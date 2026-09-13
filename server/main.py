@@ -6235,7 +6235,7 @@ def enqueue_global_batch(payload: GlobalBatchRequest) -> Dict[str, Any]:
     target_device_ids = sanitize_device_id_list(payload.device_ids)
     with db_lock, get_conn() as conn:
         device_rows = conn.execute(
-            "SELECT id, active_domain FROM devices ORDER BY name COLLATE NOCASE",
+            "SELECT id, active_domain FROM devices WHERE status = 'connected' ORDER BY name COLLATE NOCASE",
         ).fetchall()
         if target_device_ids:
             allowed_ids = set(target_device_ids)

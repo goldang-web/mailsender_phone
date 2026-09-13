@@ -3440,6 +3440,13 @@ function getActionTargetDeviceIds() {
     .filter((deviceId) => Boolean(deviceId));
 }
 
+function getOnlineActionTargetDeviceIds() {
+  return getVisibleDevices()
+    .filter((device) => (device?.status || "") === "connected")
+    .map((device) => device?.id)
+    .filter((deviceId) => Boolean(deviceId));
+}
+
 function computeDomainCounts() {
   const counts = { all: 0, naver: 0, daum: 0 };
   (state.devices || []).forEach((device) => {
@@ -12143,13 +12150,13 @@ function updateDeviceCard(card, device) {
 }
 
 function resolveMonitoringStatus(device) {
+  if ((device?.status || "") !== "connected") {
+    return "offline";
+  }
   if (hasActiveBatchJob(device)) {
     return "running";
   }
-  if ((device?.status || "") === "connected") {
-    return "idle";
-  }
-  return "offline";
+  return "idle";
 }
 
 function formatMonitoringUpdated(iso) {
@@ -14396,7 +14403,7 @@ async function handleGlobalSendSingle() {
   const scopeLabel = getFilterScopeLabel();
   const targetIds = getActionTargetDeviceIds();
   if (!targetIds.length) {
-    setGlobalStatus(`${scopeLabel}에 예약할 디바이스가 없습니다.`, "info");
+    setGlobalStatus(`${scopeLabel}에 단일 발송을 예약할 디바이스가 없습니다.`, "info");
     return;
   }
   const originalText = sendBtn.textContent;
@@ -14537,9 +14544,9 @@ async function handleGlobalSendAll() {
   setGlobalBatchHeaderMode(headerMode);
   const headerModeLabel = getGlobalBatchHeaderModeLabel(headerMode);
   const scopeLabel = getFilterScopeLabel();
-  const targetIds = getActionTargetDeviceIds();
+  const targetIds = getOnlineActionTargetDeviceIds();
   if (!targetIds.length) {
-    setGlobalStatus(`${scopeLabel}에 예약할 디바이스가 없습니다.`, "info");
+    setGlobalStatus(`${scopeLabel}에 온라인 발송 대상 디바이스가 없습니다.`, "info");
     return;
   }
   const originalText = sendBtn.textContent;
