@@ -4,6 +4,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from itertools import count
 from typing import Any, Dict, List, Optional
 from unittest import TestCase
 from unittest.mock import patch
@@ -119,12 +120,26 @@ class AnchorDispatchTests(TestCase):
             def raise_stop_iteration(self, domain: str, total: int) -> None:
                 raise StopIteration
 
+            snapshots = []
+            original_snapshot = client_main.MailClient._build_domain_state_snapshot
+
+            def check_snapshot(client, domain, totals, *args, **kwargs):
+                snapshot = original_snapshot(client, domain, totals, *args, **kwargs)
+                with sqlite3.connect(db_path) as conn:
+                    actual = dict(conn.execute("SELECT status, COUNT(*) FROM emails GROUP BY status"))
+                for status in client_main.EMAIL_STATUSES:
+                    self.assertEqual(totals.get(status, 0), actual.get(status, 0), status)
+                snapshots.append(snapshot)
+                return snapshot
+
             with patch.object(client_main, "DATA_DIR", data_dir), \
                 patch.object(client_main, "LOG_DIR", log_dir), \
                 patch.object(client_main, "CONFIG_PATH", config_path), \
                 patch.object(client_main, "save_config", lambda cfg: None), \
                 patch.object(client_main.MailClient, "_imap_enabled", lambda self, domain: False), \
                 patch.object(client_main.MailClient, "send_job_report", lambda self, *args, **kwargs: None), \
+                patch.object(client_main.MailClient, "_build_domain_state_snapshot", check_snapshot), \
+                patch.object(client_main.time, "monotonic", side_effect=count(0, 100)), \
                 patch.object(client_main.MailClient, "_record_cycle_completion", raise_stop_iteration), \
                 patch.object(client_main, "send_via_telnet", fake_send_via_telnet):
 
@@ -163,6 +178,7 @@ class AnchorDispatchTests(TestCase):
                 client._shutdown_offline_probe_executor()
 
             self.assertEqual(len(call_log), 2)
+            self.assertTrue(any(snapshot["sent"] == 1 for snapshot in snapshots))
             self.assertEqual(call_log[0]["rcpt_to"], "primary@example.com")
             self.assertEqual(call_log[0]["bcc"], [])
             self.assertEqual(call_log[0]["anchors"], [])

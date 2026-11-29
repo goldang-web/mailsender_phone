@@ -44,7 +44,7 @@ from lib import substitution as substitution_lib
 from lib.encoding_utils import encode_substitution_value
 
 
-APP_VERSION = "0.0.133"
+APP_VERSION = "0.0.134"
 
 smtp_utils.TELNET_READ_TIMEOUT_SECONDS = 5
 
@@ -7411,7 +7411,6 @@ class MailClient:
                             rcpt_details=None,
                         )
                     recipients = [group.primary] + group.bcc
-                    previous_statuses = [item.previous_status for item in recipients]
                     bcc_processed += len(group.bcc)
                     now_stamp = now_iso()
                     detail_for_log = outcome.detail_line or outcome.status_line
@@ -7530,9 +7529,10 @@ class MailClient:
                     nouser_count += db_nouser_count
                     db_successful_recipient_count = 0
 
-                    for prev_status in previous_statuses:
-                        status_key = (prev_status or "pending").lower()
-                        domain_totals[status_key] = max(0, domain_totals.get(status_key, 0) - 1)
+                    # 예약 시 이미 원래 상태에서 reserved로 이동한 수신자입니다.
+                    domain_totals["reserved"] = max(
+                        0, domain_totals.get("reserved", 0) - len(recipients)
+                    )
 
                     for record, key, is_nouser in zip(recipients, recipient_keys, db_nouser_flags):
                         if is_nouser:
