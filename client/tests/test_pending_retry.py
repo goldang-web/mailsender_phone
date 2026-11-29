@@ -1,0 +1,150 @@
+"""임시 DB와 모의 SMTP로 재시도 한계 및 순환 제외를 검증합니다."""
+import sqlite3
+import tempfile
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import TestCase
+from unittest.mock import patch
+
+from test_anchor_dispatch import client_main as main
+
+
+class PendingRetryTests(TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        data = root / "data"
+        logs = root / "logs"
+        logs.mkdir()
+        for domain in main.DOMAINS:
+            (data / domain).mkdir(parents=True)
+        for name, value in (("DATA_DIR", data), ("LOG_DIR", logs),
+                            ("CONFIG_PATH", root / "settings.json")):
+            self.stack.enter_context(patch.object(main, name, value))
+        self.stack.enter_context(patch.object(main, "save_config"))
+        self.stack.enter_context(patch.object(main.MailClient, "refresh_public_ip", return_value=None))
+        self.stack.enter_context(patch.object(main.MailClient, "send_job_report"))
+        self.stack.enter_context(patch.object(main.MailClient, "heartbeat", return_value={}))
+        self.client = main.MailClient({"device_id": "qc", "interval": 1, "imap_settings": {}})
+        self.addCleanup(self.client._shutdown_imap_executor)
+        self.addCleanup(self.client._shutdown_offline_probe_executor)
+        self.db = self.client.domain_paths["naver"]
+        main.MailClient._build_sqlite_from_emails(self.db, ["retry@example.invalid"], "qc.txt")
+
+    def row(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.row_factory = sqlite3.Row
+            return dict(conn.execute("SELECT * FROM emails").fetchone())
+
+    def run_batch(self, once=True, success_on=None, response="550 blocked", bcc=0, nouser=False):
+        calls = []
+
+        def smtp(**kwargs):
+            calls.append(kwargs)
+            if len(calls) > 8:
+                self.fail("재시도 한계를 넘어 발송했습니다")
+            success = success_on is not None and len(calls) >= success_on
+            details = ([{"address": kwargs["rcpt_to"], "code": "550",
+                         "message": "550 5.1.1 No such user"}] if nouser else [])
+            return (success, "250 2.0.0 OK" if success else response, datetime.now(timezone.utc), details,
+                    {"code": "250" if success else "550", "message": "250 2.0.0 OK" if success else response})
+
+        with patch.object(main, "send_via_telnet", side_effect=smtp):
+            result = self.client.handle_batch_send("naver", {"config": {
+                "batch_once": once, "session_count": 1, "bcc_count": bcc,
+                "helo": "localhost", "mail_from": "qc@example.invalid",
+            }}, "qc-job")
+        return result, calls
+
+    def test_three_blocks_stop_in_once_and_infinite_modes(self):
+        for once in (True, False):
+            with self.subTest(once=once):
+                self.client.handle_reset_domain_status("naver", {}, "reset")
+                result, calls = self.run_batch(once)
+                row = self.row()
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(row["status"], "failed")
+                self.assertEqual(row["pending_retry_count"], 3)
+                self.assertIn("3회", row["last_error"])
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.result["failed"], 1)
+                _, calls = self.run_batch(once)
+                self.assertEqual(calls, [])
+
+    def test_success_before_limit_resets_retry_count(self):
+        result, calls = self.run_batch(success_on=3)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.row()["status"], "sent")
+        self.assertEqual(self.row()["pending_retry_count"], 0)
+
+    def test_bcc_records_each_reach_limit(self):
+        main.MailClient._build_sqlite_from_emails(
+            self.db, ["a@example.invalid", "b@example.invalid"], "qc.txt")
+        _, calls = self.run_batch(bcc=1)
+        self.assertEqual(len(calls), 3)
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT status,pending_retry_count FROM emails").fetchall(),
+                [("failed", 3), ("failed", 3)])
+
+    def test_retry_count_survives_schema_check_and_reset_clears_it(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE emails SET pending_retry_count=2")
+        self.client._upgrade_domain_schemas()
+        self.assertEqual(self.row()["pending_retry_count"], 2)
+        _, calls = self.run_batch()
+        self.assertEqual(len(calls), 1)
+        self.client.handle_reset_domain_status("naver", {}, "reset")
+        self.assertEqual(self.row()["pending_retry_count"], 0)
+        self.assertEqual(self.row()["status"], "pending")
+
+    def test_existing_db_migrates_without_losing_rows(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("ALTER TABLE emails DROP COLUMN pending_retry_count")
+        self.client._upgrade_domain_schemas()
+        self.assertEqual(self.row()["email"], "retry@example.invalid")
+        self.assertEqual(self.row()["pending_retry_count"], 0)
+
+    def test_nouser_is_excluded_without_consuming_retries(self):
+        _, calls = self.run_batch(nouser=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.row()["status"], "nouser")
+        self.assertEqual(self.row()["pending_retry_count"], 0)
+
+    def test_exhausted_record_stays_excluded_while_other_rows_cycle(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE emails SET status='failed', pending_retry_count=3")
+            conn.execute("INSERT INTO emails (email,created_at,updated_at) VALUES (?, ?, ?)",
+                         ("active@example.invalid", main.now_iso(), main.now_iso()))
+        calls = []
+
+        def smtp(**kwargs):
+            calls.append(kwargs["rcpt_to"])
+            return True, "250 2.0.0 OK", datetime.now(timezone.utc), [], {
+                "code": "250", "message": "250 2.0.0 OK"}
+
+        with patch.object(main, "send_via_telnet", side_effect=smtp), patch.object(
+                self.client, "_is_cancel_requested", side_effect=lambda _: len(calls) >= 3):
+            self.client.handle_batch_send("naver", {"config": {"batch_once": False}}, "qc")
+        self.assertEqual(calls, ["active@example.invalid"] * 3)
+        self.assertEqual(self.row()["status"], "failed")
+        self.assertEqual(self.row()["pending_retry_count"], 3)
+
+    def test_queue_return_does_not_consume_retries(self):
+        with patch.object(self.client, "_is_cancel_requested", return_value=True):
+            _, calls = self.run_batch()
+        self.assertEqual(calls, [])
+        self.assertEqual(self.row()["status"], "pending")
+        self.assertEqual(self.row()["pending_retry_count"], 0)
+
+    def test_known_throttle_responses_also_stop_at_three(self):
+        for response in ("550 5.7.2 rejected", "452 4.7.1 Sent too many messages"):
+            with self.subTest(response=response):
+                self.client.handle_reset_domain_status("naver", {}, "reset")
+                with patch.object(self.client, "_perform_ip_change", return_value=(True, "QC IP", None)):
+                    _, calls = self.run_batch(response=response)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(self.row()["status"], "failed")
+                self.assertEqual(self.row()["pending_retry_count"], 3)

@@ -44,7 +44,7 @@ from lib import substitution as substitution_lib
 from lib.encoding_utils import encode_substitution_value
 
 
-APP_VERSION = "0.0.135"
+APP_VERSION = "0.0.136"
 
 smtp_utils.TELNET_READ_TIMEOUT_SECONDS = 5
 
@@ -518,6 +518,7 @@ CREATE TABLE IF NOT EXISTS emails (
     reserved_at TEXT,
     next_retry_at TEXT,
     attempts INTEGER DEFAULT 0,
+    pending_retry_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     meta TEXT DEFAULT '{}',
     created_at TEXT NOT NULL,
@@ -4229,6 +4230,10 @@ class MailClient:
                 if "emailtextnotnullunique" in compact or "unique(email)" in compact:
                     needs_rebuild = True
                     reasons.append("email UNIQUE 제약 제거")
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(emails)")}
+                if "pending_retry_count" not in columns:
+                    conn.execute("ALTER TABLE emails ADD COLUMN pending_retry_count INTEGER NOT NULL DEFAULT 0")
+                    conn.commit()
                 if not needs_rebuild:
                     return
                 reason_label = ", ".join(reasons) if reasons else "스키마 재구성"
@@ -4254,7 +4259,7 @@ class MailClient:
     def _rebuild_emails_table(self, conn: sqlite3.Connection) -> None:
         columns = (
             "id, email, source_file, version, status, priority, reserved_by, reserved_at, "
-            "next_retry_at, attempts, last_error, meta, created_at, updated_at"
+            "next_retry_at, attempts, pending_retry_count, last_error, meta, created_at, updated_at"
         )
         create_sql = (
             """
@@ -4269,6 +4274,7 @@ class MailClient:
                 reserved_at TEXT,
                 next_retry_at TEXT,
                 attempts INTEGER DEFAULT 0,
+                pending_retry_count INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
                 meta TEXT DEFAULT '{}',
                 created_at TEXT NOT NULL,
@@ -5481,6 +5487,7 @@ class MailClient:
                 report_progress("convert", 0)
 
             inserted_count = self._ensure_sqlite_db(target_path, original_bytes, filename)
+            self._ensure_emails_table_schema(normalized, target_path)
 
             if inserted_count >= 0 and not convert_stage_started:
                 report_progress("convert", 0)
@@ -5685,11 +5692,13 @@ class MailClient:
                         reserved_by=NULL,
                         reserved_at=NULL,
                         next_retry_at=NULL,
+                        pending_retry_count=0,
                         updated_at=?
                     WHERE status!='pending'
                        OR reserved_by IS NOT NULL
                        OR reserved_at IS NOT NULL
                        OR next_retry_at IS NOT NULL
+                       OR pending_retry_count != 0
                     """,
                     (now_stamp,),
                 )
@@ -6600,7 +6609,7 @@ class MailClient:
                             SUM(CASE WHEN status='reserved' THEN 1 ELSE 0 END) AS reserved_count,
                             SUM(CASE WHEN status='block' THEN 1 ELSE 0 END) AS block_count,
                             SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS sent_count,
-                            SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count
+                            SUM(CASE WHEN status='failed' AND pending_retry_count < 3 THEN 1 ELSE 0 END) AS failed_count
                         FROM emails
                         """
                     ).fetchone()
@@ -6666,7 +6675,7 @@ class MailClient:
                                 SUM(CASE WHEN status='reserved' THEN 1 ELSE 0 END) AS reserved_count,
                                 SUM(CASE WHEN status='block' THEN 1 ELSE 0 END) AS block_count,
                                 SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS sent_count,
-                                SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count
+                                SUM(CASE WHEN status='failed' AND pending_retry_count < 3 THEN 1 ELSE 0 END) AS failed_count
                             FROM emails
                             """
                         ).fetchone()
@@ -6691,7 +6700,7 @@ class MailClient:
                             reserved_by=NULL,
                             reserved_at=NULL,
                             updated_at=?
-                        WHERE status IN ('sent','failed')
+                        WHERE status IN ('sent','failed') AND pending_retry_count < 3
                         """,
                         (now_stamp,),
                     )
@@ -7530,6 +7539,7 @@ class MailClient:
                     db_nouser_count = sum(1 for flag in db_nouser_flags if flag)
                     nouser_count += db_nouser_count
                     db_successful_recipient_count = 0
+                    retry_exhausted_count = 0
 
                     # 예약 시 이미 원래 상태에서 reserved로 이동한 수신자입니다.
                     domain_totals["reserved"] = max(
@@ -7537,14 +7547,24 @@ class MailClient:
                     )
 
                     for record, key, is_nouser in zip(recipients, recipient_keys, db_nouser_flags):
+                        retry_row = conn.execute(
+                            "SELECT pending_retry_count FROM emails WHERE id=?", (record.id,)
+                        ).fetchone()
+                        pending_retries = int(retry_row["pending_retry_count"] or 0)
                         if is_nouser:
                             persist_status = "nouser"
                             last_error_value = (nouser_map.get(key) or "550 5.1.1 No such user")[:500]
                         elif throttle_detected or outcome.delivery_status == "block":
-                            persist_status = "pending"
+                            pending_retries += 1
+                            persist_status = "failed" if pending_retries >= 3 else "pending"
                             last_error_value = error_text
+                            if persist_status == "failed":
+                                retry_exhausted_count += 1
+                                last_error_value = f"pending 재시도 3회 한계 도달 · {error_text or 'SMTP 차단/제한 응답'}"
+                                print(f"[재시도 종료] {record.email} · {last_error_value}")
                         elif data_ok:
                             persist_status = "sent"
+                            pending_retries = 0
                             last_error_value = None
                             db_successful_recipient_count += 1
                         else:
@@ -7556,6 +7576,7 @@ class MailClient:
                             SET status=?,
                                 updated_at=?,
                                 attempts = attempts + 1,
+                                pending_retry_count=?,
                                 last_error=?,
                                 reserved_by=NULL,
                                 reserved_at=NULL
@@ -7564,6 +7585,7 @@ class MailClient:
                             (
                                 persist_status,
                                 now_stamp,
+                                pending_retries,
                                 last_error_value,
                                 record.id,
                             ),
@@ -7588,7 +7610,8 @@ class MailClient:
                         sequence_total = max(0, int(self.sent_sequences.get(normalized, 0)))
                         effective_failed = max(0, group_size_actual - db_nouser_count)
                         if outcome.delivery_status == "block":
-                            block_count += effective_failed
+                            block_count += max(0, effective_failed - retry_exhausted_count)
+                            failed_count += retry_exhausted_count
                         else:
                             failed_count += effective_failed
                         last_error = failure_detail
