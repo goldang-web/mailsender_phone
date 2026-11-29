@@ -60,6 +60,7 @@ DEFAULT_DOMAIN_CONFIG: Dict[str, Any] = {
     "mail_from": "",
     "header": "",
     "all_headers_unique": False,
+    "batch_once": False,
     "session_count": 1,
     "bcc_count": 0,
     "anchor_interval": 0,
@@ -175,6 +176,7 @@ GLOBAL_CONFIG_DEVICE_FIELDS = (
     "mail_from",
     "header",
     "all_headers_unique",
+    "batch_once",
     "rcpt_to",
     "bcc_count",
     "session_count",
@@ -2013,6 +2015,8 @@ def _init_db() -> None:
                     (derived_limit, row["rowid"]),
                 )
             config_columns.add("daum_idle_stop_limit")
+        if "batch_once" not in config_columns:
+            conn.execute("ALTER TABLE device_configs ADD COLUMN batch_once INTEGER NOT NULL DEFAULT 0")
         if "all_headers_unique" not in config_columns:
             conn.execute(
                 "ALTER TABLE device_configs ADD COLUMN all_headers_unique INTEGER NOT NULL DEFAULT 0"
@@ -2654,6 +2658,7 @@ def serialize_config(row: Dict[str, Any], *, include_secret: bool = True) -> Dic
         "smtp_port": row.get("smtp_port", 25),
         "mail_from": row.get("mail_from", ""),
         "header": row.get("header", ""),
+        "batch_once": bool(row.get("batch_once", 0)),
         "all_headers_unique": all_headers_unique,
         "message_id_auto": message_id_enabled,
         "message_id_pattern": message_id_pattern,
@@ -3978,6 +3983,7 @@ class DeviceConfigPayload(BaseModel):
     smtp_port: Optional[int] = 25
     mail_from: Optional[str] = ""
     header: Optional[str] = ""
+    batch_once: Optional[bool] = None
     all_headers_unique: Optional[bool] = False
     message_id_auto: Optional[bool] = True
     message_id_pattern: Optional[str] = MESSAGE_ID_PATTERN_DEFAULT
@@ -4351,7 +4357,7 @@ def update_device_config_row(
     conn.execute(
         """
         UPDATE device_configs
-        SET helo=?, smtp_host=?, smtp_port=?, mail_from=?, header=?, all_headers_unique=?, message_id_auto=?, message_id_pattern=?, session_count=?, bcc_count=?, anchor_interval=?, anchor_email=?, rcpt_to=?,
+        SET helo=?, smtp_host=?, smtp_port=?, mail_from=?, header=?, batch_once=?, all_headers_unique=?, message_id_auto=?, message_id_pattern=?, session_count=?, bcc_count=?, anchor_interval=?, anchor_email=?, rcpt_to=?,
             daum_idle_watch_enabled=?, daum_idle_ip_change_seconds=?, daum_idle_stop_seconds=?, daum_idle_stop_limit=?,
             updated_at=?
         WHERE device_id=? AND domain=?
@@ -4362,6 +4368,7 @@ def update_device_config_row(
             int(payload.smtp_port or 25),
             payload.mail_from or "",
             payload.header or "",
+            int(payload.batch_once if payload.batch_once is not None else bool(config_data.get("batch_once", 0))),
             all_headers_unique_flag,
             message_id_auto_flag,
             sanitized_pattern,
@@ -4529,6 +4536,7 @@ class GlobalConfigPayload(DeviceScopedRequest):
     smtp_host: Optional[str] = None
     mail_from: Optional[str] = None
     header: Optional[str] = None
+    batch_once: Optional[bool] = None
     all_headers_unique: Optional[bool] = None
     rcpt_to: Optional[str] = None
     bcc_count: Optional[int] = None
@@ -4887,7 +4895,7 @@ def apply_global_config_endpoint(payload: GlobalConfigPayload) -> Dict[str, Any]
             elif field == "session_count":
                 value_to_apply = sanitize_session_count(raw_value)
                 should_apply = raw_value is not None
-            elif field == "all_headers_unique":
+            elif field in ("all_headers_unique", "batch_once"):
                 if raw_value is None:
                     continue
                 value_to_apply = 1 if raw_value else 0
@@ -6180,6 +6188,7 @@ def build_config_snapshot(configs: Dict[str, Dict[str, Any]], domain: str) -> Di
     )
     daum_stop_seconds = convert_stop_limit_to_seconds(daum_stop_limit, daum_ip_change_seconds)
     return {
+        "batch_once": bool(base.get("batch_once", False)),
         "helo": base.get("helo", ""),
         "smtp_host": base.get("smtp_host", ""),
         "smtp_port": base.get("smtp_port", 25),

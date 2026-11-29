@@ -24,6 +24,12 @@ spec.loader.exec_module(client_main)
 
 class AnchorDispatchTests(TestCase):
     def test_anchor_separate_send_when_bcc_disabled(self) -> None:
+        self.run_batch(False)
+
+    def test_batch_once_finishes_without_recycling(self) -> None:
+        self.run_batch(True)
+
+    def run_batch(self, batch_once: bool) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             base_path = Path(tmpdir)
             data_dir = base_path / "data"
@@ -161,6 +167,7 @@ class AnchorDispatchTests(TestCase):
 
                 payload = {
                     "config": {
+                        "batch_once": batch_once,
                         "smtp_host": "",
                         "smtp_port": 25,
                         "helo": "localhost",
@@ -172,8 +179,15 @@ class AnchorDispatchTests(TestCase):
                     }
                 }
 
-                with self.assertRaises(StopIteration):
-                    client.handle_batch_send("naver", payload, "job-anchor")
+                if batch_once:
+                    result = client.handle_batch_send("naver", payload, "job-anchor")
+                    self.assertEqual(result.status, "success")
+                    self.assertIn("DB 1회 발송 완료", result.message)
+                    with sqlite3.connect(db_path) as conn:
+                        self.assertEqual(conn.execute("SELECT status FROM emails").fetchone()[0], "sent")
+                else:
+                    with self.assertRaises(StopIteration):
+                        client.handle_batch_send("naver", payload, "job-anchor")
                 client._shutdown_imap_executor()
                 client._shutdown_offline_probe_executor()
 

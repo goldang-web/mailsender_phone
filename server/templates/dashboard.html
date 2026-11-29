@@ -4188,7 +4188,7 @@ const CONFIG_FIELDS = [
   "daum_idle_ip_change_seconds",
   "daum_idle_stop_limit",
 ];
-const CONFIG_TOGGLE_FIELDS = ["message_id_auto", "all_headers_unique", "daum_idle_watch_enabled"];
+const CONFIG_TOGGLE_FIELDS = ["batch_once", "message_id_auto", "all_headers_unique", "daum_idle_watch_enabled"];
 const CARD_COLUMNS_KEY = "dashboard.cardColumns";
 const CARD_COLUMNS_MIN = 2;
 const CARD_COLUMNS_MAX = 4;
@@ -4829,6 +4829,7 @@ function initialFieldValues(config) {
     header: config?.header || "",
     message_id_pattern: config?.message_id_pattern || MESSAGE_ID_PATTERN_DEFAULT,
     message_id_auto: typeof config?.message_id_auto === "boolean" ? config.message_id_auto : Boolean(config?.message_id_auto ?? true),
+    batch_once: Boolean(config?.batch_once),
     all_headers_unique: Boolean(config?.all_headers_unique),
     session_count: sanitizeSessionValue(config?.session_count ?? "1"),
     bcc_count: formatBccValue(config?.bcc_count ?? 0),
@@ -4937,6 +4938,7 @@ function collectConfigPayload(card, currentDevice, domain) {
       header: card.querySelector('[data-field="header"]').value,
       message_id_auto: messageIdAutoValue,
       message_id_pattern: messageIdPatternValue,
+      batch_once: Boolean(card.querySelector('[data-field="batch_once"]')?.checked),
       all_headers_unique: allHeadersUniqueValue,
       session_count: Number(sessionValue) || 1,
       bcc_count: parseBccInput(bccValue),
@@ -10835,6 +10837,8 @@ function populateConfigForm(card, device, domain) {
   if (messageIdAutoInput) messageIdAutoInput.checked = Boolean(cache.values.message_id_auto);
   const allHeadersUniqueInput = card.querySelector('[data-field="all_headers_unique"]');
   if (allHeadersUniqueInput) allHeadersUniqueInput.checked = Boolean(cache.values.all_headers_unique);
+  const batchOnceInput = card.querySelector('[data-field="batch_once"]');
+  if (batchOnceInput) batchOnceInput.checked = Boolean(cache.values.batch_once);
   const sessionInput = card.querySelector('[data-field="session_count"]');
   if (sessionInput && document.activeElement !== sessionInput) sessionInput.value = cache.values.session_count;
   const bccInput = card.querySelector('[data-field="bcc_count"]');
@@ -11434,6 +11438,7 @@ function attachCardEvents(card) {
         smtp_host: payload.smtp_host,
         mail_from: payload.mail_from,
         header: payload.header,
+        batch_once: payload.batch_once,
         all_headers_unique: payload.all_headers_unique,
         rcpt_to: payload.rcpt_to,
         session_count: payload.session_count,
@@ -11458,7 +11463,8 @@ function attachCardEvents(card) {
             smtp_host: payload.smtp_host,
             mail_from: payload.mail_from,
             header: payload.header,
-            all_headers_unique: payload.all_headers_unique,
+            batch_once: payload.batch_once,
+        all_headers_unique: payload.all_headers_unique,
             rcpt_to: payload.rcpt_to,
             session_count: payload.session_count,
             bcc_count: payload.bcc_count,
@@ -12022,6 +12028,10 @@ function buildDeviceCard(device) {
       <p class="field-hint" data-domain-only="daum">
         Sent가 지정 시간 동안 기록되지 않으면 자동으로 IP를 변경하고, 연속 변경 횟수가 한계를 넘으면 발송을 중단합니다.
       </p>
+      <label class="inline-checkbox">
+        <input type="checkbox" data-field="batch_once">
+        <span>DB 1회 발송 후 자동 종료</span>
+      </label>
       <div class="action-bar">
         <label class="field rcpt-field">
           <span>단일 발송 RCPT TO</span>
@@ -14150,6 +14160,9 @@ async function handleGlobalApply(options = {}) {
   const upcomingRulesSnapshot = JSON.stringify(substitutionPayload);
 
   const payload = {};
+  if (Object.prototype.hasOwnProperty.call(overrides, "batch_once")) {
+    payload.batch_once = Boolean(overrides.batch_once);
+  }
   const targetDomainValue = activeDomainValue || sanitizeGlobalDomain(state.globalDraft.active_domain);
   if (targetDomainValue) {
     payload.target_domain = targetDomainValue;

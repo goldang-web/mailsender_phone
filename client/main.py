@@ -44,7 +44,7 @@ from lib import substitution as substitution_lib
 from lib.encoding_utils import encode_substitution_value
 
 
-APP_VERSION = "0.0.134"
+APP_VERSION = "0.0.135"
 
 smtp_utils.TELNET_READ_TIMEOUT_SECONDS = 5
 
@@ -6591,6 +6591,8 @@ class MailClient:
                     return True
 
                 def recycle_consumed_rows() -> bool:
+                    if _normalize_bool_flag(config.get("batch_once"), default=False):
+                        return False
                     summary_row = conn.execute(
                         """
                         SELECT
@@ -7944,6 +7946,8 @@ class MailClient:
             )
         success = failed_count == 0 and fatal_error is None
         base_message = "배치 발송 완료" if success else "배치 발송 중 오류"
+        if _normalize_bool_flag(config.get("batch_once"), default=False):
+            base_message = "DB 1회 발송 완료 · 자동 종료" if success else "DB 1회 처리 완료 · 오류 포함"
         final_message = format_summary(base_message, summary)
         error_message = None
         if fatal_error:
