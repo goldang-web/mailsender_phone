@@ -13,13 +13,16 @@ FastAPI 기반의 대시보드와 REST API를 제공하여 다중 디바이스 �
 ```bash
 uv venv .venv
 source .venv/bin/activate
-uv pip install fastapi uvicorn
+uv sync --inexact
 uvicorn server.main:app --host 0.0.0.0 --port 8000
 ```
 
 ## 테스트
+
+저장소 루트에서 실행합니다. 개발 의존성은 `uv.lock`으로 고정되며, 테스트 DB는 임시 폴더에 생성한 뒤 자동 삭제합니다.
+
 ```bash
-python3 -m unittest discover -s tests
+uv run --inexact --project server pytest server/tests -q
 ```
 
 ## 주요 경로
@@ -30,3 +33,5 @@ python3 -m unittest discover -s tests
 
 ## 브라우저 접속
 서버가 실행 중이면 `http://<서버주소>:8000/` 에 접속하여 대시보드를 이용할 수 있습니다.
+
+운영 데이터 경로를 분리하려면 `MAILSENDER_DATA_DIR` 환경 변수를 지정합니다. 지정하지 않으면 기존처럼 `server/` 아래의 DB와 storage를 사용합니다.

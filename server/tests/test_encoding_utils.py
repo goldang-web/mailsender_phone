@@ -1,8 +1,8 @@
 import random
 import unittest
 
-from encoding_utils import encode_substitution_value, normalize_encoding_name
-from mungu_care_encoding import encode_mungu_care
+from server.encoding_utils import encode_substitution_value, normalize_encoding_name
+from server.mungu_care_encoding import encode_mungu_care
 
 
 class EncodingUtilsTestCase(unittest.TestCase):

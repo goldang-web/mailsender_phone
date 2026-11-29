@@ -1,6 +1,6 @@
 [project]
 name = "mailsender-client"
-version = "0.0.61"
+version = "0.0.137"
 description = "모바일 메일 발송 클라이언트"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -10,3 +10,6 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+dev = ["pytest>=8.4,<9"]

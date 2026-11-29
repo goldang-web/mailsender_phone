@@ -44,7 +44,7 @@ from lib import substitution as substitution_lib
 from lib.encoding_utils import encode_substitution_value
 
 
-APP_VERSION = "0.0.136"
+APP_VERSION = "0.0.137"
 
 smtp_utils.TELNET_READ_TIMEOUT_SECONDS = 5
 
@@ -903,6 +903,7 @@ class JobResult:
     message: Optional[str] = None
     result: Optional[Dict[str, object]] = None
     error: Optional[str] = None
+    report_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
 @dataclass
@@ -1177,6 +1178,8 @@ class MailClient:
         self._pending_job_ids: Set[str] = set()
         self._pending_job_reports: Deque[Tuple[JobResult, List[Dict[str, object]], bool]] = deque()
         self._pending_job_reports_lock = threading.Lock()
+        self._heartbeat_delivery_lock = threading.RLock()
+        self._received_job_ids: Set[str] = set()
         self._report_flush_lock = threading.Lock()
         self._report_flush_in_progress: bool = False
         self._report_flush_thread: Optional[threading.Thread] = None
@@ -4911,6 +4914,7 @@ class MailClient:
             "job_reports": [
                 {
                     "job_id": report.job_id,
+                    "report_id": report.report_id,
                     "status": report.status,
                     "message": report.message,
                     "result": report.result,
@@ -4926,6 +4930,28 @@ class MailClient:
         return data
 
     def _post_heartbeat(self, payload: Dict[str, object], *, log_context: str, critical: bool) -> Dict[str, object]:
+        # 수신 확인과 중복 제거를 직렬화해 동시 하트비트의 작업 중복 실행을 방지합니다.
+        with self._heartbeat_delivery_lock:
+            payload["received_job_ids"] = sorted(self._received_job_ids)
+            data = self._post_heartbeat_request(payload, log_context=log_context, critical=critical)
+            jobs = data.get("jobs")
+            if isinstance(jobs, list):
+                fresh_jobs = []
+                for job in jobs:
+                    if not isinstance(job, dict):
+                        continue
+                    job_id = str(job.get("job_id") or "").strip()
+                    if not job_id or job_id in self._received_job_ids:
+                        continue
+                    self._received_job_ids.add(job_id)
+                    fresh_jobs.append(job)
+                data["jobs"] = fresh_jobs
+            for report in payload.get("job_reports") or []:
+                if report.get("status") in {"success", "failed", "cancelled"}:
+                    self._received_job_ids.discard(str(report.get("job_id") or ""))
+            return data
+
+    def _post_heartbeat_request(self, payload: Dict[str, object], *, log_context: str, critical: bool) -> Dict[str, object]:
         try:
             session = self.report_session if getattr(self, "_download_in_progress", False) else self.session
             response = self._request(
@@ -6522,8 +6548,6 @@ class MailClient:
                 emit_batch_halt_marker("SCHEDULE_STOP", stop_reason, severity="warning")
                 release_pending_queue("예약된 자동 정지")
 
-        check_schedule_trigger()
-
         try:
             with sqlite3.connect(db_path) as conn:
                 conn.row_factory = sqlite3.Row
@@ -7419,6 +7443,7 @@ class MailClient:
                             delivery_status="failed",
                             status_line="예외 발생",
                             detail_line=str(exc),
+                            sent_at=utc_now(),
                             rcpt_details=None,
                         )
                     recipients = [group.primary] + group.bcc

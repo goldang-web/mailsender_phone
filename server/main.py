@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import logging
+import os
 import json
 import random
 import re
@@ -22,7 +23,10 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from encoding_utils import encode_substitution_value, normalize_encoding_name
+if __package__:
+    from .encoding_utils import encode_substitution_value, normalize_encoding_name
+else:
+    from encoding_utils import encode_substitution_value, normalize_encoding_name
 from email.utils import make_msgid
 
 DOMAINS = ("naver", "daum")
@@ -138,8 +142,9 @@ IMAP_FAILURE_ACTIONS = {"none", "stop_device", "stop_all"}
 app = FastAPI(title="MailSender Control Server")
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "control.db"
-STORAGE_ROOT = BASE_DIR / "storage"
+DATA_DIR = Path(os.environ.get("MAILSENDER_DATA_DIR", str(BASE_DIR)))
+DB_PATH = DATA_DIR / "control.db"
+STORAGE_ROOT = DATA_DIR / "storage"
 
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 db_lock = threading.RLock()
@@ -725,7 +730,7 @@ def sanitize_iso_timestamp(value: Any) -> Optional[str]:
     try:
         parsed = datetime.fromisoformat(normalized)
     except ValueError:
-        return candidate
+        return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     else:
@@ -1114,8 +1119,8 @@ def canonicalize_substitution_rules(
     static_entries: Dict[str, Dict[str, Any]] = {}
 
     for item in raw:
-        if hasattr(item, "dict") and callable(getattr(item, "dict")):
-            data = item.dict()
+        if hasattr(item, "model_dump") and callable(getattr(item, "model_dump")):
+            data = item.model_dump()
         elif isinstance(item, dict):
             data = item
         else:
@@ -1450,20 +1455,8 @@ def prune_device_logs(conn: sqlite3.Connection, device_id: str, limit: int = MAX
     )
 
 
-def sanitize_iso_timestamp(value: Optional[str]) -> str:
-    candidate = (value or "").strip()
-    if not candidate:
-        return now_ts()
-    normalized = candidate.replace("Z", "+00:00") if "Z" in candidate else candidate
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return now_ts()
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.isoformat()
+def sanitize_batch_stop_timestamp(value: Optional[str]) -> str:
+    return sanitize_iso_timestamp(value) or now_ts()
 
 
 def sanitize_optional_text(value: Optional[str], *, length: int = 255) -> Optional[str]:
@@ -1884,6 +1877,15 @@ def _init_db() -> None:
                 started_at TEXT,
                 finished_at TEXT,
                 FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS job_report_receipts (
+                device_id TEXT NOT NULL,
+                report_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (device_id, report_id),
+                FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
             );
 
             CREATE INDEX IF NOT EXISTS idx_jobs_device_status ON jobs(device_id, status);
@@ -2327,7 +2329,7 @@ def _prepare_domain_preview_payload(
     sanitized: List[Dict[str, Any]] = []
     for entry in entries:
         if isinstance(entry, DomainPreviewEntryPayload):
-            entry_data = entry.dict()
+            entry_data = entry.model_dump()
         elif isinstance(entry, dict):
             entry_data = entry
         else:
@@ -3471,6 +3473,9 @@ def update_job_status(
     ).fetchone()
     if not row:
         return None
+    # 오프라인 중 stale 실패 처리된 작업은 복구 후 실제 결과로 갱신할 수 있습니다.
+    if row["status"] in {"success", "cancelled"}:
+        return None
     now = now_ts()
     fields: Dict[str, Any] = {"status": status}
     if status == "running" and not row["started_at"]:
@@ -4096,6 +4101,7 @@ class DomainStatePayload(BaseModel):
 
 class JobReportPayload(BaseModel):
     job_id: str
+    report_id: Optional[str] = Field(default=None, max_length=128)
     status: str
     message: Optional[str] = None
     result: Optional[Dict[str, Any]] = None
@@ -4143,6 +4149,7 @@ class ImapReportPayload(BaseModel):
 
 class HeartbeatRequest(BaseModel):
     device_name: str
+    received_job_ids: Optional[List[str]] = None
     active_domain: Optional[str] = "naver"
     domain_states: List[DomainStatePayload] = Field(default_factory=list)
     job_reports: List[JobReportPayload] = Field(default_factory=list)
@@ -4208,7 +4215,7 @@ def sanitize_preset_name(value: Any) -> str:
 
 
 def build_config_preset_payload(payload: DeviceConfigPayload) -> Dict[str, Any]:
-    raw = payload.dict()
+    raw = payload.model_dump()
     preset: Dict[str, Any] = {}
     preset["helo"] = str(raw.get("helo") or "").strip()
     preset["smtp_host"] = str(raw.get("smtp_host") or "").strip()
@@ -7373,8 +7380,8 @@ def record_batch_stop_log(device_id: str, domain: str, payload: BatchStopLogCrea
         device = get_device(device_id, conn=conn)
         if not device:
             raise HTTPException(status_code=404, detail="디바이스를 찾을 수 없습니다.")
-        started_at = sanitize_iso_timestamp(payload.started_at)
-        stopped_at = sanitize_iso_timestamp(payload.stopped_at or now_ts())
+        started_at = sanitize_batch_stop_timestamp(payload.started_at)
+        stopped_at = sanitize_batch_stop_timestamp(payload.stopped_at)
         elapsed_seconds = int(payload.elapsed_seconds or 0)
         if elapsed_seconds < 0:
             elapsed_seconds = 0
@@ -8095,6 +8102,23 @@ def heartbeat(device_id: str, payload: HeartbeatRequest) -> HeartbeatResponse:
             log_console(f"[IMAP] 자동 전체 중지: {auto_stop_context['reason']}")
         dispatched_jobs: List[JobDispatchPayload] = []
         for report in payload.job_reports:
+            if not report.report_id and report.status.lower() in {"success", "failed", "cancelled"}:
+                previous = conn.execute(
+                    "SELECT status FROM jobs WHERE id=? AND device_id=?", (report.job_id, device_id)
+                ).fetchone()
+                if previous and previous["status"] == report.status.lower():
+                    continue
+            if report.report_id:
+                receipt = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO job_report_receipts (device_id, report_id, job_id, created_at)
+                    SELECT ?, ?, ?, ?
+                    WHERE EXISTS (SELECT 1 FROM jobs WHERE id=? AND device_id=?)
+                    """,
+                    (device_id, report.report_id, report.job_id, now, report.job_id, device_id),
+                )
+                if receipt.rowcount == 0:
+                    continue
             updated_row = update_job_status(
                 conn,
                 device_id,
@@ -8110,7 +8134,8 @@ def heartbeat(device_id: str, payload: HeartbeatRequest) -> HeartbeatResponse:
             """
             SELECT *
             FROM jobs
-            WHERE device_id=? AND status='pending' AND cancel_requested=0
+            WHERE device_id=? AND (status='pending' OR (?=1 AND status='dispatched'))
+              AND cancel_requested=0
             ORDER BY
                 CASE job_type
                     WHEN 'disconnect' THEN -2
@@ -8122,9 +8147,12 @@ def heartbeat(device_id: str, payload: HeartbeatRequest) -> HeartbeatResponse:
                 END,
                 created_at ASC
             """,
-            (device_id,),
+            (device_id, int(payload.received_job_ids is not None)),
         ).fetchall()
+        received_ids = set(payload.received_job_ids or [])
         for row in pending_jobs:
+            if row["status"] == "dispatched" and row["id"] in received_ids:
+                continue
             conn.execute(
                 "UPDATE jobs SET status='dispatched', queued_at=? WHERE id=?",
                 (now, row["id"]),

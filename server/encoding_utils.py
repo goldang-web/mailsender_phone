@@ -4,7 +4,10 @@ import base64
 import random
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from mungu_care_encoding import encode_mungu_care
+if __package__:
+    from .mungu_care_encoding import encode_mungu_care
+else:
+    from mungu_care_encoding import encode_mungu_care
 
 EncodingChoice = Callable[[Sequence[str]], str]
 

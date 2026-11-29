@@ -34,3 +34,13 @@ uv run python main.py
 - `settings.json`: 서버 주소, 디바이스 이름/ID, 동기화 정보 등의 로컬 설정
 
 텍스트(.txt) 형태의 주소 목록을 업로드하면 클라이언트가 자동으로 SQLite DB로 변환하여 Inject합니다.
+
+## 자동 테스트
+
+저장소 루트에서 다음 명령으로 실행합니다. 실제 SMTP 발송 없이 임시 DB와 모의 응답으로 검증합니다.
+
+```bash
+uv run --inexact --project client pytest client/tests -q
+```
+
+`pending` 복귀가 3회 누적된 레코드는 `failed`로 확정되어 1회 및 무한 순환 발송에서 제외됩니다. 재시도 횟수는 DB에 저장되며, 성공 시 또는 DB 전체 초기화 시 0으로 돌아갑니다.

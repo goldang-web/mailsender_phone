@@ -1,5 +1,16 @@
 # 기능 검증 플로우
 
+## 자동 회귀 테스트
+
+저장소 루트에서 실행합니다. 개발 의존성은 각 프로젝트의 lock 파일로 관리합니다.
+
+```bash
+uv run --inexact --project client pytest client/tests -q
+uv run --inexact --project server pytest server/tests -q
+```
+
+서버 테스트는 운영 DB와 분리된 임시 데이터 경로를 사용하고 종료 시 삭제합니다. 주요 회귀 항목은 pending 3회 제한, 무한 순환 제외, 워커 예외, 자동 중지, 작업 재전달 및 수신 확인, 보고 ID 기반 중복 방지입니다.
+
 요구사항별로 수동으로 확인할 수 있는 절차입니다.
 
 ## 1. 서버 기동 및 대시보드 확인
