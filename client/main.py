@@ -44,7 +44,7 @@ from lib import substitution as substitution_lib
 from lib.encoding_utils import encode_substitution_value
 
 
-APP_VERSION = "0.0.137"
+APP_VERSION = "0.0.138"
 
 smtp_utils.TELNET_READ_TIMEOUT_SECONDS = 5
 
@@ -6139,7 +6139,7 @@ class MailClient:
             self._maybe_flush_sent_sequences(force=True)
         return job_result
 
-    def handle_batch_send(self, domain: Optional[str], payload: Dict[str, object], job_id: str) -> JobResult:
+    def handle_batch_send(self, domain: Optional[str], payload: Dict[str, object], job_id: str, *, sent_for_limit: int = 0) -> JobResult:
         if not domain:
             return JobResult(job_id=job_id, status="failed", message="도메인 정보가 없습니다.")
         normalized = domain.lower()
@@ -6161,6 +6161,7 @@ class MailClient:
         session_count = max(1, self._sanitize_session_count(config.get("session_count")))
         bcc_count = self._sanitize_bcc_count(config.get("bcc_count"))
         group_size = max(1, 1 + bcc_count)
+        sent_limit = int(config.get("sent_stop_count", 5000)) if config.get("sent_stop_enabled") else 0
         recipient_limit = self._sanitize_recipient_limit(config.get("smtp_recipient_limit"))
         anchor_interval = self._sanitize_anchor_interval(config.get("anchor_interval"))
         reserved_timeout_seconds = self._sanitize_reserved_timeout(config.get("reserved_timeout_seconds"))
@@ -6832,8 +6833,15 @@ class MailClient:
                         previous_status = (record.previous_status or "pending").lower()
                         domain_totals[previous_status] = domain_totals.get(previous_status, 0) + 1
 
+                def remaining_capacity() -> int:
+                    reserved = sum(1 + len(g.bcc) + len(g.injected) for g in inflight.values())
+                    return sent_limit - sent_for_limit - reserved
+
                 def next_group() -> Optional[DispatchGroup]:
                     if stop_requested:
+                        return None
+                    available = remaining_capacity() if sent_limit else group_size
+                    if available <= 0:
                         return None
                     while not pending_queue:
                         newly_reserved = reserve_candidates(fetch_batch_size)
@@ -6847,7 +6855,7 @@ class MailClient:
                         pending_queue.extend(newly_reserved)
                     primary_email = pending_queue.popleft()
                     bcc_items: List[DispatchEmail] = []
-                    while len(bcc_items) < bcc_count:
+                    while len(bcc_items) < min(bcc_count, available - 1):
                         if pending_queue:
                             bcc_items.append(pending_queue.popleft())
                             continue
@@ -7034,6 +7042,9 @@ class MailClient:
                         return group
                     group.injected = []
                     max_total = recipient_limit
+                    if sent_limit:
+                        capacity = remaining_capacity()
+                        max_total = min(max_total, capacity) if max_total else capacity
                     if max_total > 0:
                         max_bcc_allowed = max(0, max_total - 1)
                         if len(group.bcc) > max_bcc_allowed:
@@ -7429,6 +7440,7 @@ class MailClient:
                         next_line = "다음 배수 없음"
                     self._emit_imap_section("IMAP 다음 배수", [next_line], domain=normalized)
                 def process_future(future: Future, group: DispatchGroup) -> None:
+                    nonlocal sent_for_limit, cancel_requested, threshold_check_request
                     nonlocal processed, sent_count, block_count, failed_count, last_error
                     nonlocal stop_requested, fatal_error, stop_reason, bcc_processed, anchor_processed
                     nonlocal restart_required, restart_reason
@@ -7697,6 +7709,16 @@ class MailClient:
                         )
                         if daum_idle_guard.stop_triggered:
                             log_line = f"{log_line} | daumidle_stop=1"
+                    if sent_limit and session_success:
+                        sent_for_limit += success_increment
+                        log_line += f" {sent_for_limit}/{sent_limit}중단"
+                        if sent_for_limit >= sent_limit:
+                            stop_reason = f"Sent {sent_limit:,}건 도달 · 자동 정지"
+                            cancel_requested = stop_requested = True
+                            threshold_check_request = None
+                            if config.get("stop_schedule_disconnect"):
+                                self._remote_disconnect_requested = True
+                                self.connected = False
                     log_record = log_line
                     log_display = log_line
                     if not session_success:
@@ -7962,7 +7984,7 @@ class MailClient:
             info_message = restart_reason or "제한 감지로 재시작"
             print(f"[배치 발송] {domain_label} · {info_message} · 자동 재시작")
             self._maybe_flush_sent_sequences(force=True)
-            return self.handle_batch_send(domain, payload, job_id)
+            return self.handle_batch_send(domain, payload, job_id, sent_for_limit=sent_for_limit)
 
         if self._imap_settings_dirty:
             self.persist()

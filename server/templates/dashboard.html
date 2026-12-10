@@ -1773,6 +1773,12 @@ button.card-delete-btn:disabled {
   flex-direction: column;
   gap: 8px;
 }
+.device-schedule-row {
+  display: grid;
+  grid-template-columns: 6em 7em auto;
+  align-items: center;
+  gap: 8px;
+}
 .schedule-time-wrapper {
   display: flex;
   align-items: center;
@@ -2840,7 +2846,7 @@ button:not(:disabled):hover {
       <button type="button" class="summary-nav-btn" id="lockResetAllBtn" title="모든 카드의 고정을 해제합니다." disabled>전체 고정 해제</button>
     </div>
     <label class="summary-toggle">
-      <input type="checkbox" id="onlineOnlyToggle">
+      <input type="checkbox" id="onlineOnlyToggle" checked>
       온라인만 보기
     </label>
   </div>
@@ -3399,10 +3405,7 @@ function getDomainFilterLabel(filter = state.domainFilter) {
 }
 
 function shouldApplyOnlineFilter() {
-  if (!state.filterOnlineOnly || state.deviceEditMode) {
-    return false;
-  }
-  return (state.devices || []).some((device) => (device?.status || "") === "connected");
+  return state.filterOnlineOnly;
 }
 
 function matchesDomainFilter(device, filter = state.domainFilter) {
@@ -3963,13 +3966,13 @@ const state = {
   globalTab: loadGlobalTabPreference(),
   globalBatchHeaderMode: loadGlobalBatchHeaderModePreference(),
   domainFilter: loadDomainFilterPreference(),
-  filterOnlineOnly: false,
+  filterOnlineOnly: true,
   deletingDevices: new Set(),
   configPresets: {},
 };
 
 removeLegacyHiddenOfflinePreference();
-state.filterOnlineOnly = loadOnlineOnlyPreference();
+
 
 const DOMAIN_LABELS = { naver: "네이버", daum: "다음" };
 const STATUS_LABELS = {
@@ -4283,7 +4286,7 @@ function markSampleCard(card) {
   });
 }
 const cardRegistry = {};
-const ONLINE_ONLY_KEY = "dashboard.onlineOnlyFilter";
+
 const LEGACY_HIDDEN_OFFLINE_KEY = "dashboard.hiddenOfflineDevices";
 const THEME_STORAGE_KEY = "dashboard.themePreference";
 const VALID_THEMES = ["light", "dark", "system"];
@@ -4372,24 +4375,6 @@ function clampNumber(value, min, max, fallback) {
     return fallback;
   }
   return Math.min(max, Math.max(min, parsed));
-}
-
-function loadOnlineOnlyPreference() {
-  try {
-    const stored = localStorage.getItem(ONLINE_ONLY_KEY);
-    return stored === "true";
-  } catch (err) {
-    console.warn("온라인 필터 설정을 불러오지 못했습니다.", err);
-    return false;
-  }
-}
-
-function persistOnlineOnlyPreference(enabled) {
-  try {
-    localStorage.setItem(ONLINE_ONLY_KEY, enabled ? "true" : "false");
-  } catch (err) {
-    console.warn("온라인 필터 설정 저장에 실패했습니다.", err);
-  }
 }
 
 function getLogPanelPreference(deviceId) {
@@ -6122,7 +6107,9 @@ async function requestDeviceScheduleUpdate(card, device, domain, payload) {
     card.__deviceData = { ...device };
     updateDeviceSchedule(card, device, normalizedDomain, updatedConfig);
     const savedTime = sanitizeScheduleTime(updatedConfig.stop_schedule_time) || "";
-    if (payload.enabled && savedTime) {
+    if ("sent_stop_count" in payload) {
+      setNotice(card, "Sent 중지 설정을 저장했습니다.");
+    } else if (payload.enabled && savedTime) {
       setNotice(card, `자동 중지를 매일 ${savedTime}에 실행하도록 저장했습니다.`);
     } else if (payload.enabled) {
       setNotice(card, "예약 시간이 비어 있어 자동 중지를 비활성화했습니다.", "info");
@@ -6164,6 +6151,10 @@ function updateDeviceSchedule(card, device, domain, config) {
   const lastRunEl = scheduleCard.querySelector('[data-role="scheduleLastRun"]');
   const hintEl = scheduleCard.querySelector('[data-role="scheduleHint"]');
 
+  const sentToggle = scheduleCard.querySelector('[data-field="sent_stop_enabled"]');
+  const sentCount = scheduleCard.querySelector('[data-field="sent_stop_count"]');
+  sentToggle.checked = Boolean(config?.sent_stop_enabled);
+  if (document.activeElement !== sentCount) sentCount.value = config?.sent_stop_count || 5000;
   const enabled = Boolean(config?.stop_schedule_enabled);
   const disconnectEnabled = Boolean(config?.stop_schedule_disconnect);
   const timeValue = sanitizeScheduleTime(config?.stop_schedule_time) || "";
@@ -6193,7 +6184,7 @@ function updateDeviceSchedule(card, device, domain, config) {
       statusEl.textContent = `${timeValue} 예정`;
       statusEl.dataset.state = "active";
     } else {
-      statusEl.textContent = "비활성";
+      statusEl.textContent = sentToggle.checked ? `Sent ${sentCount.value}건 예정` : "비활성";
       statusEl.dataset.state = "disabled";
     }
   }
@@ -6210,7 +6201,9 @@ function updateDeviceSchedule(card, device, domain, config) {
     }
   }
   if (hintEl) {
-    if (!timeValue) {
+    if (sentToggle.checked) {
+      hintEl.textContent = enabled ? "시간과 Sent 중 먼저 도달한 기준에서 중지합니다." : "설정한 Sent 건수에 도달하면 중지합니다.";
+    } else if (!timeValue) {
       hintEl.textContent = "HH:MM 형식으로 입력하세요.";
     } else if (!enabled) {
       hintEl.textContent = `저장된 시간 ${timeValue} · 토글을 켜면 적용됩니다.`;
@@ -8896,6 +8889,28 @@ function updateSingleSendControls(card, device) {
   card.dataset.currentSingleJobDomain = activeDomain;
   card.dataset.currentSingleJobId = singleActive ? (singleJob?.id || "") : "";
   card.dataset.currentImapJobId = imapActive ? (imapJob?.id || "") : "";
+  const copyButton = card.querySelector('[data-action="copy-record"]');
+  if (copyButton && !copyButton.dataset.bound) {
+    copyButton.dataset.bound = "true";
+    copyButton.addEventListener("click", async () => {
+      const device = resolveCardDevice(card) || card.__deviceData || {};
+      const value = field => card.querySelector('[data-field="' + field + '"]').value;
+      const now = new Date();
+      const pad = n => String(n).padStart(2, "0");
+      const stamp = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+      const body = [`${device.name || device.id} · ${stamp}`, "",
+        "Mail From : " + value("mail_from"), "HELO      : " + value("helo"),
+        "", "Header", value("header")].join("\n");
+      const fence = "`".repeat(Math.max(3, ...(body.match(/`+/g) || []).map(run => run.length + 1)));
+      try {
+        await writeSubstitutionTextToClipboard([fence + "text", body, fence].join("\n"));
+        copyButton.textContent = "복사됨 ✓";
+        setTimeout(() => { copyButton.textContent = "기록용 복사"; }, 1500);
+      } catch {
+        setNotice(card, "클립보드에 복사하지 못했습니다.", "error");
+      }
+    });
+  }
   const previewBtn = card.querySelector('button[data-action="single-preview"]');
   if (previewBtn && !previewBtn.dataset.bound) {
     previewBtn.dataset.bound = "true";
@@ -11263,6 +11278,20 @@ function attachCardEvents(card) {
   const scheduleTimeInput = card.querySelector('[data-field="stop_schedule_time"]');
   const scheduleDisconnectToggle = card.querySelector('[data-field="stop_schedule_disconnect"]');
 
+  const sentToggle = card.querySelector('[data-field="sent_stop_enabled"]');
+  const sentCount = card.querySelector('[data-field="sent_stop_count"]');
+  async function saveSentStop() {
+    if (!sentCount.value || !sentCount.reportValidity()) return;
+    const device = getDevice();
+    const domain = getActiveDomain(card, device.active_domain);
+    try {
+      await requestDeviceScheduleUpdate(card, device, domain, {
+        sent_stop_enabled: sentToggle.checked, sent_stop_count: Number(sentCount.value),
+      });
+    } catch { /* 저장 오류는 공통 처리기에서 표시합니다. */ }
+  }
+  sentToggle.addEventListener("change", saveSentStop);
+  sentCount.addEventListener("change", saveSentStop);
   if (scheduleTimeInput) {
     const commitTimeChange = async () => {
       const formatted = formatScheduleInputValue(scheduleTimeInput.value);
@@ -12042,6 +12071,7 @@ function buildDeviceCard(device) {
           <button data-action="save">설정 저장</button>
           <button class="ghost" data-action="copy-global">전체 적용</button>
           <button class="ghost" data-action="single-preview">미리보기</button>
+          <button class="ghost" data-action="copy-record">기록용 복사</button>
           <button class="ghost" data-action="lock-refresh">다시 뽑기</button>
           <button class="ghost" data-action="lock-toggle">고정 모드</button>
           <button class="ghost" data-action="lock-copy" title="고정된 값을 다른 카드로 복사합니다.">고정값 복사</button>
@@ -12094,20 +12124,15 @@ function buildDeviceCard(device) {
     </div>
     <div class="device-schedule" data-role="deviceSchedule">
       <div class="device-schedule-header">
-        <label class="schedule-toggle">
-          <input type="checkbox" data-field="stop_schedule_enabled">
-          <span>자동 중지</span>
-        </label>
-        <label class="schedule-toggle">
-          <input type="checkbox" data-field="stop_schedule_disconnect">
-          <span>중지 후 연결해제</span>
-        </label>
-        <span class="device-schedule-pill" data-role="scheduleStatus">비활성</span>
+        <strong>자동 중지</strong>
+        <span class="device-schedule-pill" data-role="scheduleStatus"></span>
       </div>
       <div class="device-schedule-body">
-        <div class="schedule-time-wrapper">
-          <input type="text" class="schedule-time-input" data-field="stop_schedule_time" inputmode="numeric" maxlength="5" autocomplete="off" spellcheck="false" placeholder="예: 02:30">
-        </div>
+        <div class="device-schedule-row"><label><input type="checkbox" data-field="stop_schedule_enabled"> 시간 기준</label>
+          <input class="schedule-time-input" data-field="stop_schedule_time" maxlength="5" placeholder="02:30" aria-label="중지 시간"></div>
+        <div class="device-schedule-row"><label><input type="checkbox" data-field="sent_stop_enabled"> Sent 기준</label>
+          <input type="number" class="input-compact" min="1" max="2147483647" data-field="sent_stop_count" aria-label="중지 Sent 건수"> 건</div>
+        <label><input type="checkbox" data-field="stop_schedule_disconnect"> 중지 후 연결 해제</label>
         <div class="device-schedule-meta">
           <span>다음 실행: <strong data-role="scheduleNextRun">--</strong></span>
           <span>마지막 실행: <strong data-role="scheduleLastRun">--</strong></span>
@@ -12363,7 +12388,7 @@ function renderDevices() {
     seenIds.add(device.id);
   });
 
-  if (!visibleCards) {
+  if (!visibleCards && !applyOnlineFilter) {
     const sampleDevice = createSampleDevice();
     ensureSamplePreset(sampleDevice);
     let sampleCard = cardRegistry[sampleDevice.id];
@@ -12452,19 +12477,6 @@ async function loadDevices(options = {}) {
     state.devices = devices;
     updateDeviceFilterCounts();
     updateDeviceFilterTabs();
-    if (state.filterOnlineOnly) {
-      const hasOnlineDevices = (state.devices || []).some((device) => device.status === "connected");
-      const hasAnyDevices = (state.devices || []).length > 0;
-      if (hasAnyDevices && !hasOnlineDevices) {
-        state.filterOnlineOnly = false;
-        persistOnlineOnlyPreference(false);
-        const toggle = document.getElementById("onlineOnlyToggle");
-        if (toggle) {
-          toggle.checked = false;
-        }
-        setGlobalStatus("온라인 디바이스가 없어 전체 보기를 표시합니다.", "info");
-      }
-    }
     const activeIds = new Set((state.devices || []).map((device) => device.id));
     if (state.deletingDevices?.size) {
       Array.from(state.deletingDevices).forEach((deviceId) => {
@@ -12522,7 +12534,7 @@ function initOnlineOnlyToggle() {
   toggle.checked = Boolean(state.filterOnlineOnly);
   toggle.addEventListener("change", () => {
     state.filterOnlineOnly = toggle.checked;
-    persistOnlineOnlyPreference(state.filterOnlineOnly);
+
     renderDevices();
   });
 }

@@ -38,7 +38,7 @@ class PendingRetryTests(TestCase):
             conn.row_factory = sqlite3.Row
             return dict(conn.execute("SELECT * FROM emails").fetchone())
 
-    def run_batch(self, once=True, success_on=None, response="550 blocked", bcc=0, nouser=False):
+    def run_batch(self, once=True, success_on=None, response="550 blocked", bcc=0, nouser=False, **config):
         calls = []
 
         def smtp(**kwargs):
@@ -54,9 +54,22 @@ class PendingRetryTests(TestCase):
         with patch.object(main, "send_via_telnet", side_effect=smtp):
             result = self.client.handle_batch_send("naver", {"config": {
                 "batch_once": once, "session_count": 1, "bcc_count": bcc,
-                "helo": "localhost", "mail_from": "qc@example.invalid",
+                "helo": "localhost", "mail_from": "qc@example.invalid", **config,
             }}, "qc-job")
         return result, calls
+
+    def test_sent_limit_with_parallel_bcc_leaves_remainder_pending(self):
+        main.MailClient._build_sqlite_from_emails(
+            self.db, [f"{i}@example.invalid" for i in range(20)], "qc.txt")
+        result, _ = self.run_batch(success_on=1, bcc=3, session_count=4,
+                                   sent_stop_count=7, sent_stop_enabled=True,
+                                   stop_schedule_disconnect=True)
+        self.assertEqual(result.status, "cancelled")
+        self.assertIn("Sent 7건 도달", result.message)
+        self.assertTrue(self.client._remote_disconnect_requested)
+        with sqlite3.connect(self.db) as conn:
+            counts = dict(conn.execute("SELECT status, COUNT(*) FROM emails GROUP BY status"))
+        self.assertEqual(counts, {"sent": 7, "pending": 13})
 
     def test_three_blocks_stop_in_once_and_infinite_modes(self):
         for once in (True, False):

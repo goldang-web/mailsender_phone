@@ -2017,6 +2017,10 @@ def _init_db() -> None:
                     (derived_limit, row["rowid"]),
                 )
             config_columns.add("daum_idle_stop_limit")
+        if "sent_stop_enabled" not in config_columns:
+            conn.execute("ALTER TABLE device_configs ADD COLUMN sent_stop_enabled INTEGER NOT NULL DEFAULT 0")
+        if "sent_stop_count" not in config_columns:
+            conn.execute("ALTER TABLE device_configs ADD COLUMN sent_stop_count INTEGER NOT NULL DEFAULT 5000")
         if "batch_once" not in config_columns:
             conn.execute("ALTER TABLE device_configs ADD COLUMN batch_once INTEGER NOT NULL DEFAULT 0")
         if "all_headers_unique" not in config_columns:
@@ -2660,6 +2664,8 @@ def serialize_config(row: Dict[str, Any], *, include_secret: bool = True) -> Dic
         "smtp_port": row.get("smtp_port", 25),
         "mail_from": row.get("mail_from", ""),
         "header": row.get("header", ""),
+        "sent_stop_enabled": bool(row.get("sent_stop_enabled")),
+        "sent_stop_count": row.get("sent_stop_count", 5000),
         "batch_once": bool(row.get("batch_once", 0)),
         "all_headers_unique": all_headers_unique,
         "message_id_auto": message_id_enabled,
@@ -4066,7 +4072,9 @@ class ActiveDomainRequest(BaseModel):
 
 
 class DeviceScheduleUpdateRequest(BaseModel):
-    enabled: bool
+    sent_stop_enabled: Optional[bool] = None
+    sent_stop_count: Optional[int] = Field(default=None, ge=1, le=2147483647)
+    enabled: Optional[bool] = None
     time: Optional[str] = None
     disconnect: Optional[bool] = None
 
@@ -6079,6 +6087,15 @@ def update_device_schedule(device_id: str, domain: str, payload: DeviceScheduleU
         if not config_row:
             raise HTTPException(status_code=404, detail="도메인 설정을 찾을 수 없습니다.")
         config_data = to_dict(config_row)
+        if payload.sent_stop_count is not None and payload.sent_stop_enabled is not None:
+            conn.execute("UPDATE device_configs SET sent_stop_enabled=?, sent_stop_count=?, updated_at=? WHERE device_id=? AND domain=?",
+                         (int(payload.sent_stop_enabled), payload.sent_stop_count, now_ts(), device_id, normalized))
+            if payload.enabled is None:
+                conn.commit()
+                config_data.update(sent_stop_enabled=payload.sent_stop_enabled, sent_stop_count=payload.sent_stop_count)
+                return {"config": serialize_config(config_data, include_secret=False)}
+        if payload.enabled is None:
+            raise HTTPException(status_code=422, detail="자동 중지 설정이 필요합니다.")
         previous_enabled = sanitize_stop_schedule_enabled(config_data.get("stop_schedule_enabled"))
         previous_time = sanitize_stop_schedule_time(config_data.get("stop_schedule_time"))
         previous_last_run = sanitize_stop_schedule_last_run(config_data.get("stop_schedule_last_run"))
@@ -6195,6 +6212,9 @@ def build_config_snapshot(configs: Dict[str, Dict[str, Any]], domain: str) -> Di
     )
     daum_stop_seconds = convert_stop_limit_to_seconds(daum_stop_limit, daum_ip_change_seconds)
     return {
+        "sent_stop_enabled": bool(base.get("sent_stop_enabled")),
+        "sent_stop_count": base.get("sent_stop_count", 5000),
+        "stop_schedule_disconnect": bool(base.get("stop_schedule_disconnect")),
         "batch_once": bool(base.get("batch_once", False)),
         "helo": base.get("helo", ""),
         "smtp_host": base.get("smtp_host", ""),
