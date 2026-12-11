@@ -4156,6 +4156,7 @@ class ImapReportPayload(BaseModel):
 
 
 class HeartbeatRequest(BaseModel):
+    supports_sent_stop: bool = False
     device_name: str
     received_job_ids: Optional[List[str]] = None
     active_domain: Optional[str] = "naver"
@@ -8177,7 +8178,15 @@ def heartbeat(device_id: str, payload: HeartbeatRequest) -> HeartbeatResponse:
                 "UPDATE jobs SET status='dispatched', queued_at=? WHERE id=?",
                 (now, row["id"]),
             )
-            dispatched_jobs.append(JobDispatchPayload(**serialize_job_dispatch(row)))
+            dispatch = serialize_job_dispatch(row)
+            if (row["job_type"] == "batch_send" and not payload.supports_sent_stop
+                    and (dispatch["payload"].get("config") or {}).get("sent_stop_enabled")):
+                reason = "Sent 자동 중지를 확인할 수 없어 발송을 시작하지 않았습니다. 클라이언트를 v0.0.139 이상으로 업데이트하고 재시작하세요."
+                report = JobReportPayload(job_id=row["id"], status="failed", message=reason, error=reason)
+                updated = update_job_status(conn, device_id, row["id"], "failed", reason, None, reason)
+                handle_job_completion(conn, updated, report)
+                continue
+            dispatched_jobs.append(JobDispatchPayload(**dispatch))
         control_rows = conn.execute(
             """
             SELECT id, cancel_requested

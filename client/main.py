@@ -44,7 +44,7 @@ from lib import substitution as substitution_lib
 from lib.encoding_utils import encode_substitution_value
 
 
-APP_VERSION = "0.0.138"
+APP_VERSION = "0.0.139"
 
 smtp_utils.TELNET_READ_TIMEOUT_SECONDS = 5
 
@@ -4932,6 +4932,7 @@ class MailClient:
     def _post_heartbeat(self, payload: Dict[str, object], *, log_context: str, critical: bool) -> Dict[str, object]:
         # 수신 확인과 중복 제거를 직렬화해 동시 하트비트의 작업 중복 실행을 방지합니다.
         with self._heartbeat_delivery_lock:
+            payload["supports_sent_stop"] = True
             payload["received_job_ids"] = sorted(self._received_job_ids)
             data = self._post_heartbeat_request(payload, log_context=log_context, critical=critical)
             jobs = data.get("jobs")
@@ -6545,7 +6546,7 @@ class MailClient:
             if self._schedule_due(normalized):
                 stop_requested = True
                 cancel_requested = True
-                stop_reason = "예약된 자동 정지 실행"
+                stop_reason = f'예약된 자동 정지 실행 · {self._get_schedule_state(normalized)["time"]}'
                 emit_batch_halt_marker("SCHEDULE_STOP", stop_reason, severity="warning")
                 release_pending_queue("예약된 자동 정지")
 
@@ -7711,7 +7712,7 @@ class MailClient:
                             log_line = f"{log_line} | daumidle_stop=1"
                     if sent_limit and session_success:
                         sent_for_limit += success_increment
-                        log_line += f" {sent_for_limit}/{sent_limit}중단"
+                        log_line += f" | sentstop={sent_for_limit}/{sent_limit}"
                         if sent_for_limit >= sent_limit:
                             stop_reason = f"Sent {sent_limit:,}건 도달 · 자동 정지"
                             cancel_requested = stop_requested = True
@@ -7719,6 +7720,9 @@ class MailClient:
                             if config.get("stop_schedule_disconnect"):
                                 self._remote_disconnect_requested = True
                                 self.connected = False
+                    schedule = self._get_schedule_state(normalized)
+                    if session_success and schedule.get("enabled") and schedule.get("time"):
+                        log_line += f' | stoptime={schedule["time"]}'
                     log_record = log_line
                     log_display = log_line
                     if not session_success:

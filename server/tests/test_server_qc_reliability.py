@@ -44,6 +44,16 @@ class ServerReliabilityTests(TestCase):
         # 재시작한 클라이언트는 이전 메모리 큐를 잃었으므로 다시 받아야 합니다.
         self.assertEqual(len(self.heartbeat(received_job_ids=[]).jobs), 1)
 
+    def test_sent_limited_batch_requires_client_support(self):
+        with server.get_conn() as conn:
+            job = server.create_job(conn, "qc", "naver", "batch_send", {"config": {"sent_stop_enabled": True}})
+            conn.commit()
+        self.assertNotIn(job["id"], [j.job_id for j in self.heartbeat().jobs])
+        with server.get_conn() as conn:
+            row = conn.execute("SELECT status, error FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            self.assertEqual(row["status"], "failed")
+            self.assertIn("Sent 자동 중지", row["error"])
+
     def test_running_job_is_not_replayed(self):
         self.heartbeat(received_job_ids=[])
         self.heartbeat(received_job_ids=[], job_reports=[self.report(logs=False)])

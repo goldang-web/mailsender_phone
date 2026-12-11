@@ -8503,6 +8503,14 @@ function buildLogDisplayText(entry) {
   if (ipValue) {
     baseText = `${ipValue} - ${baseText}`;
   }
+  if (lowerLabel === "sent") {
+    const progress = parsed.meta.sentstop;
+    if (progress) {
+      const [sent, limit] = progress.split("/");
+      baseText += ` - ${progress}${sent === limit ? " 도달 · 자동 중지" : ""}`;
+    }
+    if (parsed.meta.stoptime) baseText += ` - ${parsed.meta.stoptime} 종료 예정`;
+  }
   const isSuccess = Boolean(entry?.success);
   if (!isSuccess) {
     const detailSource = parsed.meta?.detail || parsed.meta?.error || entry?.detail || entry?.error;
@@ -11284,11 +11292,12 @@ function attachCardEvents(card) {
     if (!sentCount.value || !sentCount.reportValidity()) return;
     const device = getDevice();
     const domain = getActiveDomain(card, device.active_domain);
-    try {
-      await requestDeviceScheduleUpdate(card, device, domain, {
-        sent_stop_enabled: sentToggle.checked, sent_stop_count: Number(sentCount.value),
-      });
-    } catch { /* 저장 오류는 공통 처리기에서 표시합니다. */ }
+    const settings = {sent_stop_enabled: sentToggle.checked, sent_stop_count: Number(sentCount.value)};
+    const previous = card.sentStopSave || Promise.resolve();
+    card.sentStopSave = previous.catch(() => {}).then(() =>
+      requestDeviceScheduleUpdate(card, device, domain, settings)
+    );
+    try { await card.sentStopSave; } catch { /* 저장 오류는 공통 처리기에서 표시합니다. */ }
   }
   sentToggle.addEventListener("change", saveSentStop);
   sentCount.addEventListener("change", saveSentStop);
@@ -11781,6 +11790,7 @@ function attachCardEvents(card) {
     const currentDevice = getDevice();
     const domain = card.querySelector(`input[name="domain-${currentDevice.id}"]:checked`)?.value || currentDevice.active_domain || "naver";
     try {
+      await card.sentStopSave;
       await ensureConfigSynced(card, currentDevice, domain);
     } catch (err) {
       setNotice(card, err.message || "설정 저장에 실패했습니다.", "error");
@@ -14582,6 +14592,7 @@ async function handleGlobalSendAll() {
   sendBtn.textContent = "전체 발송 예약 중...";
   try {
     sendBtn.textContent = "자동 중지 적용 중...";
+    await Promise.all(targetIds.map(id => cardRegistry[id]?.sentStopSave));
     const scheduleSynced = await syncGlobalScheduleBeforeBatch(targetIds);
     if (!scheduleSynced) {
       return;
