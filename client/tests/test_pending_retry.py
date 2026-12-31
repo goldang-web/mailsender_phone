@@ -174,6 +174,58 @@ class PendingRetryTests(TestCase):
         self.assertGreaterEqual(len(headers), 4)
         self.assertGreater(len(set(headers)), 1, "개별화 꺼짐 상태에서도 재시작 간 헤더가 동일합니다")
 
+    def test_sent_restart_rerolls_realistic_html_header(self):
+        # 사용자 실제 설정(HML 헤더 + 여러 랜덤 토큰)에서 재시작 전후 헤더가
+        # 실제로 재치환되는지 값으로 확인한다.
+        main.MailClient._build_sqlite_from_emails(
+            self.db, [f"{i}@example.invalid" for i in range(6)], "qc.txt")
+        header_template = (
+            "From: ${랜덤:영소:1-2}비${랜덤:영소:1-2}야/ "
+            "<${랜덤:영소:6}@${랜덤:영소:6}.sbs>\n"
+            "Subject: ${랜덤:영소:4}\n"
+            "To: ${랜덤:영소:6}.${랜덤:숫자:4}@naver.com\n"
+        )
+        substitution_payload = {
+            "template": {
+                "mail_from": "${랜덤:영소:6}@hera119.com",
+                "helo": "${랜덤:영소:6}.com",
+                "header": header_template,
+            },
+            "rules": [{"key": "k", "source": "v-${랜덤:영소:6}", "encoding": "none", "value": ""}],
+        }
+        headers = []
+
+        def smtp(**kwargs):
+            headers.append(kwargs.get("header_text"))
+            return (True, "250 2.0.0 OK", datetime.now(timezone.utc), [],
+                    {"code": "250", "message": "250 2.0.0 OK"})
+
+        # 서버가 치환한 것처럼 resolved_config(치환된 헤더)를 작업 config로 전달한다.
+        resolved_config, _ = main.substitution_lib.resolve_config(
+            substitution_payload["template"], substitution_payload["rules"],
+            random_generator=__import__("random").SystemRandom(),
+        )
+        with patch.object(main, "send_via_telnet", side_effect=smtp):
+            result = self.client.handle_batch_send("naver", {"config": {
+                "batch_once": True, "session_count": 1, "bcc_count": 0,
+                "all_headers_unique": False,
+                "mail_from": resolved_config.get("mail_from"),
+                "helo": resolved_config.get("helo"),
+                "header": resolved_config.get("header"),
+                "sent_stop_count": 2, "sent_stop_enabled": True,
+                "sent_restart_enabled": True,
+            }, "substitution": substitution_payload}, "qc-job")
+
+        self.assertEqual(result.status, "success")
+        print("\n=== 재시작 간 헤더 (치환 확인) ===")
+        for i, header in enumerate(headers):
+            first_line = (header or "").splitlines()[0] if header else ""
+            print(f"session {i + 1}: {first_line}")
+        # 치환 후 남아 있는 토큰이 없어야 하고, 세션(=재시작 회차)마다 헤더가 달라야 한다.
+        for header in headers:
+            self.assertNotIn("${", header or "", "치환되지 않은 토큰이 남아 있습니다")
+        self.assertGreater(len(set(headers)), 1, "재시작 간 헤더가 동일합니다")
+
     def test_three_blocks_stop_in_once_and_infinite_modes(self):
         for once in (True, False):
             with self.subTest(once=once):
