@@ -6155,6 +6155,8 @@ function updateDeviceSchedule(card, device, domain, config) {
   const sentCount = scheduleCard.querySelector('[data-field="sent_stop_count"]');
   sentToggle.checked = Boolean(config?.sent_stop_enabled);
   if (document.activeElement !== sentCount) sentCount.value = config?.sent_stop_count || 5000;
+  const restartToggle = scheduleCard.querySelector('[data-field="sent_restart_enabled"]');
+  if (restartToggle) restartToggle.checked = Boolean(config?.sent_restart_enabled);
   const enabled = Boolean(config?.stop_schedule_enabled);
   const disconnectEnabled = Boolean(config?.stop_schedule_disconnect);
   const timeValue = sanitizeScheduleTime(config?.stop_schedule_time) || "";
@@ -11288,11 +11290,16 @@ function attachCardEvents(card) {
 
   const sentToggle = card.querySelector('[data-field="sent_stop_enabled"]');
   const sentCount = card.querySelector('[data-field="sent_stop_count"]');
+  const sentRestartToggle = card.querySelector('[data-field="sent_restart_enabled"]');
   async function saveSentStop() {
     if (!sentCount.value || !sentCount.reportValidity()) return;
     const device = getDevice();
     const domain = getActiveDomain(card, device.active_domain);
-    const settings = {sent_stop_enabled: sentToggle.checked, sent_stop_count: Number(sentCount.value)};
+    const settings = {
+      sent_stop_enabled: sentToggle.checked,
+      sent_stop_count: Number(sentCount.value),
+      sent_restart_enabled: Boolean(sentRestartToggle?.checked),
+    };
     const previous = card.sentStopSave || Promise.resolve();
     card.sentStopSave = previous.catch(() => {}).then(() =>
       requestDeviceScheduleUpdate(card, device, domain, settings)
@@ -11301,6 +11308,7 @@ function attachCardEvents(card) {
   }
   sentToggle.addEventListener("change", saveSentStop);
   sentCount.addEventListener("change", saveSentStop);
+  if (sentRestartToggle) sentRestartToggle.addEventListener("change", saveSentStop);
   if (scheduleTimeInput) {
     const commitTimeChange = async () => {
       const formatted = formatScheduleInputValue(scheduleTimeInput.value);
@@ -12142,6 +12150,7 @@ function buildDeviceCard(device) {
           <input class="schedule-time-input" data-field="stop_schedule_time" maxlength="5" placeholder="02:30" aria-label="중지 시간"></div>
         <div class="device-schedule-row"><label><input type="checkbox" data-field="sent_stop_enabled"> Sent 기준</label>
           <input type="number" class="input-compact" min="1" max="2147483647" data-field="sent_stop_count" aria-label="중지 Sent 건수"> 건</div>
+        <div class="device-schedule-row"><label><input type="checkbox" data-field="sent_restart_enabled"> Sent 도달 후 자동 재시작</label></div>
         <label><input type="checkbox" data-field="stop_schedule_disconnect"> 중지 후 연결 해제</label>
         <div class="device-schedule-meta">
           <span>다음 실행: <strong data-role="scheduleNextRun">--</strong></span>

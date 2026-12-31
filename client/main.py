@@ -16,6 +16,7 @@ import string
 import math
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import closing
 from dataclasses import dataclass, field
 from email import policy
 from email.parser import Parser
@@ -44,7 +45,7 @@ from lib import substitution as substitution_lib
 from lib.encoding_utils import encode_substitution_value
 
 
-APP_VERSION = "0.0.139"
+APP_VERSION = "0.0.140"
 
 smtp_utils.TELNET_READ_TIMEOUT_SECONDS = 5
 
@@ -4218,7 +4219,7 @@ class MailClient:
         if not db_path.exists():
             return
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 create_sql = self._fetch_table_definition(conn, "emails")
                 if not create_sql:
@@ -4729,7 +4730,7 @@ class MailClient:
         query_parts.append("ORDER BY priority ASC, id ASC")
         query_parts.append("LIMIT ?")
         params.append(limit)
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             statement = "\n".join(query_parts)
             return conn.execute(statement, params).fetchall()
@@ -4757,7 +4758,7 @@ class MailClient:
         if not db_path or not db_path.exists():
             return
         last_error = None if status == "sent" else (summary[-500:] if summary else None)
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             now = now_iso()
             for row in row_list:
                 conn.execute(
@@ -5304,7 +5305,7 @@ class MailClient:
                 states.append(attach_schedule(snapshot, domain))
                 continue
             try:
-                with sqlite3.connect(db_path) as conn:
+                with closing(sqlite3.connect(db_path)) as conn, conn:
                     conn.row_factory = sqlite3.Row
                     for row in conn.execute(
                         "SELECT status, COUNT(*) AS cnt FROM emails GROUP BY status"
@@ -5635,7 +5636,7 @@ class MailClient:
                 },
             )
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 email_row = conn.execute("SELECT COUNT(*) AS cnt FROM emails").fetchone()
                 meta_row = conn.execute("SELECT COUNT(*) AS cnt FROM injection_meta").fetchone()
@@ -5649,7 +5650,7 @@ class MailClient:
                     pass
                 conn.commit()
             try:
-                with sqlite3.connect(db_path) as vacuum_conn:
+                with closing(sqlite3.connect(db_path)) as vacuum_conn, vacuum_conn:
                     vacuum_conn.execute("VACUUM")
             except sqlite3.Error:
                 pass
@@ -5701,7 +5702,7 @@ class MailClient:
             )
         try:
             totals: Dict[str, int] = {status: 0 for status in EMAIL_STATUSES}
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM emails GROUP BY status"):
                     key = str(row["status"] or "").strip().lower() or "pending"
@@ -5772,7 +5773,7 @@ class MailClient:
             )
         shuffled_count = 0
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
                     """
@@ -6163,6 +6164,8 @@ class MailClient:
         bcc_count = self._sanitize_bcc_count(config.get("bcc_count"))
         group_size = max(1, 1 + bcc_count)
         sent_limit = int(config.get("sent_stop_count", 5000)) if config.get("sent_stop_enabled") else 0
+        sent_restart_enabled = _normalize_bool_flag(config.get("sent_restart_enabled"), default=False)
+        auto_restart = sent_limit > 0 and sent_restart_enabled
         recipient_limit = self._sanitize_recipient_limit(config.get("smtp_recipient_limit"))
         anchor_interval = self._sanitize_anchor_interval(config.get("anchor_interval"))
         reserved_timeout_seconds = self._sanitize_reserved_timeout(config.get("reserved_timeout_seconds"))
@@ -6425,6 +6428,7 @@ class MailClient:
         fatal_error: Optional[str] = None
         restart_required = False
         restart_reason: Optional[str] = None
+        sent_restart_ready = False
         batch_halt_markers: Set[str] = set()
 
         def emit_batch_halt_marker(
@@ -6551,7 +6555,7 @@ class MailClient:
                 release_pending_queue("예약된 자동 정지")
 
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 for row in conn.execute(
                     "SELECT status, COUNT(*) AS cnt FROM emails GROUP BY status"
@@ -7444,7 +7448,7 @@ class MailClient:
                     nonlocal sent_for_limit, cancel_requested, threshold_check_request
                     nonlocal processed, sent_count, block_count, failed_count, last_error
                     nonlocal stop_requested, fatal_error, stop_reason, bcc_processed, anchor_processed
-                    nonlocal restart_required, restart_reason
+                    nonlocal restart_required, restart_reason, sent_restart_ready
                     nonlocal anchor_retry_pending, current_sent_counter, nouser_count
                     nonlocal mail_from_value, header_from_value
                     try:
@@ -7717,6 +7721,8 @@ class MailClient:
                             stop_reason = f"Sent {sent_limit:,}건 도달 · 자동 정지"
                             cancel_requested = stop_requested = True
                             threshold_check_request = None
+                            if auto_restart:
+                                sent_restart_ready = True
                             if config.get("stop_schedule_disconnect"):
                                 self._remote_disconnect_requested = True
                                 self.connected = False
@@ -7989,6 +7995,13 @@ class MailClient:
             print(f"[배치 발송] {domain_label} · {info_message} · 자동 재시작")
             self._maybe_flush_sent_sequences(force=True)
             return self.handle_batch_send(domain, payload, job_id, sent_for_limit=sent_for_limit)
+
+        if sent_restart_ready:
+            maybe_record_batch_stop("success", summary)
+            info_message = stop_reason or f"Sent {sent_limit:,}건 도달 · 전체발송 재시작"
+            print(f"[배치 발송] {domain_label} · {info_message} · 자동 재시작")
+            self._maybe_flush_sent_sequences(force=True)
+            return self.handle_batch_send(domain, payload, job_id, sent_for_limit=0)
 
         if self._imap_settings_dirty:
             self.persist()
@@ -8669,7 +8682,7 @@ class MailClient:
 
         def _check_existing_sqlite() -> Tuple[bool, Optional[int], Optional[str]]:
             try:
-                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+                with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn, conn:
                     conn.row_factory = sqlite3.Row
                     has_emails = conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='emails' LIMIT 1"
@@ -8918,7 +8931,7 @@ class MailClient:
     def _build_sqlite_from_emails(db_path: Path, emails: List[str], source_name: str) -> None:
         if db_path.exists():
             db_path.unlink()
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(DOMAIN_DB_SCHEMA)
@@ -8953,7 +8966,7 @@ class MailClient:
     @staticmethod
     def _count_emails_in_db(db_path: Path) -> Optional[int]:
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 row = conn.execute("SELECT COUNT(*) AS cnt FROM emails").fetchone()
                 return row["cnt"] if isinstance(row, sqlite3.Row) else (row[0] if row else 0)

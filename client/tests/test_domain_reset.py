@@ -2,6 +2,7 @@ import importlib.util
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict
@@ -33,7 +34,7 @@ class DomainResetTests(TestCase):
             log_dir.mkdir(parents=True, exist_ok=True)
 
             db_path = naver_dir / "naver.db"
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute(
                     """
                     CREATE TABLE emails (
@@ -136,7 +137,7 @@ class DomainResetTests(TestCase):
             self.assertIsNotNone(result.result)
             assert result.result is not None
             self.assertEqual(result.result.get("updated_rows"), 3)
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute("SELECT status, reserved_by, reserved_at, next_retry_at FROM emails").fetchall()
                 self.assertEqual(len(rows), 4)

@@ -2021,6 +2021,8 @@ def _init_db() -> None:
             conn.execute("ALTER TABLE device_configs ADD COLUMN sent_stop_enabled INTEGER NOT NULL DEFAULT 0")
         if "sent_stop_count" not in config_columns:
             conn.execute("ALTER TABLE device_configs ADD COLUMN sent_stop_count INTEGER NOT NULL DEFAULT 5000")
+        if "sent_restart_enabled" not in config_columns:
+            conn.execute("ALTER TABLE device_configs ADD COLUMN sent_restart_enabled INTEGER NOT NULL DEFAULT 0")
         if "batch_once" not in config_columns:
             conn.execute("ALTER TABLE device_configs ADD COLUMN batch_once INTEGER NOT NULL DEFAULT 0")
         if "all_headers_unique" not in config_columns:
@@ -2666,6 +2668,7 @@ def serialize_config(row: Dict[str, Any], *, include_secret: bool = True) -> Dic
         "header": row.get("header", ""),
         "sent_stop_enabled": bool(row.get("sent_stop_enabled")),
         "sent_stop_count": row.get("sent_stop_count", 5000),
+        "sent_restart_enabled": bool(row.get("sent_restart_enabled")),
         "batch_once": bool(row.get("batch_once", 0)),
         "all_headers_unique": all_headers_unique,
         "message_id_auto": message_id_enabled,
@@ -4074,6 +4077,7 @@ class ActiveDomainRequest(BaseModel):
 class DeviceScheduleUpdateRequest(BaseModel):
     sent_stop_enabled: Optional[bool] = None
     sent_stop_count: Optional[int] = Field(default=None, ge=1, le=2147483647)
+    sent_restart_enabled: Optional[bool] = None
     enabled: Optional[bool] = None
     time: Optional[str] = None
     disconnect: Optional[bool] = None
@@ -6089,11 +6093,16 @@ def update_device_schedule(device_id: str, domain: str, payload: DeviceScheduleU
             raise HTTPException(status_code=404, detail="도메인 설정을 찾을 수 없습니다.")
         config_data = to_dict(config_row)
         if payload.sent_stop_count is not None and payload.sent_stop_enabled is not None:
-            conn.execute("UPDATE device_configs SET sent_stop_enabled=?, sent_stop_count=?, updated_at=? WHERE device_id=? AND domain=?",
-                         (int(payload.sent_stop_enabled), payload.sent_stop_count, now_ts(), device_id, normalized))
+            restart_value = (
+                bool(payload.sent_restart_enabled)
+                if payload.sent_restart_enabled is not None
+                else bool(config_data.get("sent_restart_enabled"))
+            )
+            conn.execute("UPDATE device_configs SET sent_stop_enabled=?, sent_stop_count=?, sent_restart_enabled=?, updated_at=? WHERE device_id=? AND domain=?",
+                         (int(payload.sent_stop_enabled), payload.sent_stop_count, int(restart_value), now_ts(), device_id, normalized))
             if payload.enabled is None:
                 conn.commit()
-                config_data.update(sent_stop_enabled=payload.sent_stop_enabled, sent_stop_count=payload.sent_stop_count)
+                config_data.update(sent_stop_enabled=payload.sent_stop_enabled, sent_stop_count=payload.sent_stop_count, sent_restart_enabled=restart_value)
                 return {"config": serialize_config(config_data, include_secret=False)}
         if payload.enabled is None:
             raise HTTPException(status_code=422, detail="자동 중지 설정이 필요합니다.")
@@ -6215,6 +6224,7 @@ def build_config_snapshot(configs: Dict[str, Dict[str, Any]], domain: str) -> Di
     return {
         "sent_stop_enabled": bool(base.get("sent_stop_enabled")),
         "sent_stop_count": base.get("sent_stop_count", 5000),
+        "sent_restart_enabled": bool(base.get("sent_restart_enabled")),
         "stop_schedule_disconnect": bool(base.get("stop_schedule_disconnect")),
         "batch_once": bool(base.get("batch_once", False)),
         "helo": base.get("helo", ""),

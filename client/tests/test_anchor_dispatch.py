@@ -2,6 +2,7 @@ import importlib.util
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from itertools import count
@@ -42,7 +43,7 @@ class AnchorDispatchTests(TestCase):
             log_dir.mkdir(parents=True, exist_ok=True)
 
             db_path = naver_dir / "naver.db"
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute(
                     """
                     CREATE TABLE emails (
@@ -131,7 +132,7 @@ class AnchorDispatchTests(TestCase):
 
             def check_snapshot(client, domain, totals, *args, **kwargs):
                 snapshot = original_snapshot(client, domain, totals, *args, **kwargs)
-                with sqlite3.connect(db_path) as conn:
+                with closing(sqlite3.connect(db_path)) as conn, conn:
                     actual = dict(conn.execute("SELECT status, COUNT(*) FROM emails GROUP BY status"))
                 for status in client_main.EMAIL_STATUSES:
                     self.assertEqual(totals.get(status, 0), actual.get(status, 0), status)
@@ -183,7 +184,7 @@ class AnchorDispatchTests(TestCase):
                     result = client.handle_batch_send("naver", payload, "job-anchor")
                     self.assertEqual(result.status, "success")
                     self.assertIn("DB 1회 발송 완료", result.message)
-                    with sqlite3.connect(db_path) as conn:
+                    with closing(sqlite3.connect(db_path)) as conn, conn:
                         self.assertEqual(conn.execute("SELECT status FROM emails").fetchone()[0], "sent")
                 else:
                     with self.assertRaises(StopIteration):

@@ -23,6 +23,21 @@ class ServerReliabilityTests(TestCase):
         with server.get_conn() as conn:
             self.job = server.create_job(conn, "qc", "naver", "batch_send", {})["id"]
             conn.commit()
+        # Windows에서는 열린 SQLite 연결이 파일 잠금을 hold하므로 임시 디렉터리 정리 전에 닫는다.
+        self.addCleanup(self._close_sqlite_connections)
+
+    @staticmethod
+    def _close_sqlite_connections():
+        import gc
+        import sqlite3
+
+        gc.collect()
+        for obj in gc.get_objects():
+            if isinstance(obj, sqlite3.Connection):
+                try:
+                    obj.close()
+                except Exception:  # pylint: disable=broad-except
+                    pass
 
     def heartbeat(self, **kwargs):
         return server.heartbeat("qc", server.HeartbeatRequest(device_name="QC", **kwargs))
@@ -53,6 +68,21 @@ class ServerReliabilityTests(TestCase):
             row = conn.execute("SELECT status, error FROM jobs WHERE id=?", (job["id"],)).fetchone()
             self.assertEqual(row["status"], "failed")
             self.assertIn("Sent 자동 중지", row["error"])
+
+    def test_sent_restart_setting_is_saved_and_serialized(self):
+        # Sent 도달 후 자동 재시작 설정이 저장되고 직렬화 응답에 포함되는지 검증합니다.
+        payload = server.DeviceScheduleUpdateRequest(
+            sent_stop_enabled=True, sent_stop_count=3000, sent_restart_enabled=True)
+        result = server.update_device_schedule("qc", "naver", payload)
+        config = result["config"]
+        self.assertTrue(config["sent_stop_enabled"])
+        self.assertEqual(config["sent_stop_count"], 3000)
+        self.assertTrue(config["sent_restart_enabled"])
+        # 재시작 플래그만 꺼도 Sent 중지 설정은 유지되어야 합니다.
+        result = server.update_device_schedule("qc", "naver", server.DeviceScheduleUpdateRequest(
+            sent_stop_enabled=True, sent_stop_count=3000, sent_restart_enabled=False))
+        self.assertTrue(result["config"]["sent_stop_enabled"])
+        self.assertFalse(result["config"]["sent_restart_enabled"])
 
     def test_running_job_is_not_replayed(self):
         self.heartbeat(received_job_ids=[])

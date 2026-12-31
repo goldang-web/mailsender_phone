@@ -1,7 +1,7 @@
 """임시 DB와 모의 SMTP로 재시도 한계 및 순환 제외를 검증합니다."""
 import sqlite3
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import TestCase
@@ -34,7 +34,7 @@ class PendingRetryTests(TestCase):
         main.MailClient._build_sqlite_from_emails(self.db, ["retry@example.invalid"], "qc.txt")
 
     def row(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.row_factory = sqlite3.Row
             return dict(conn.execute("SELECT * FROM emails").fetchone())
 
@@ -67,9 +67,36 @@ class PendingRetryTests(TestCase):
         self.assertEqual(result.status, "cancelled")
         self.assertIn("Sent 7건 도달", result.message)
         self.assertTrue(self.client._remote_disconnect_requested)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             counts = dict(conn.execute("SELECT status, COUNT(*) FROM emails GROUP BY status"))
         self.assertEqual(counts, {"sent": 7, "pending": 13})
+
+    def test_sent_restart_replays_full_batch_until_queue_drained(self):
+        # Sent 도달 시 자동 재시작이 켜져 있으면 한계마다 정지하고 전체발송을 다시 시작해
+        # 대기 큐가 빌 때까지 남은 행을 계속 발송한다.
+        main.MailClient._build_sqlite_from_emails(
+            self.db, [f"{i}@example.invalid" for i in range(4)], "qc.txt")
+        result, calls = self.run_batch(once=True, success_on=1, bcc=0, session_count=1,
+                                       sent_stop_count=2, sent_stop_enabled=True,
+                                       sent_restart_enabled=True)
+        self.assertEqual(result.status, "success")
+        self.assertEqual(len(calls), 4)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            counts = dict(conn.execute("SELECT status, COUNT(*) FROM emails GROUP BY status"))
+        self.assertEqual(counts, {"sent": 4})
+
+    def test_sent_restart_disabled_stops_at_limit_without_replay(self):
+        # 자동 재시작이 꺼져 있으면 Sent 도달 시 정지하고 다시 시작하지 않는다(기존 동작).
+        main.MailClient._build_sqlite_from_emails(
+            self.db, [f"{i}@example.invalid" for i in range(4)], "qc.txt")
+        result, calls = self.run_batch(once=True, success_on=1, bcc=0, session_count=1,
+                                       sent_stop_count=2, sent_stop_enabled=True)
+        self.assertEqual(result.status, "cancelled")
+        self.assertIn("Sent 2건 도달", result.message)
+        self.assertEqual(len(calls), 2)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            counts = dict(conn.execute("SELECT status, COUNT(*) FROM emails GROUP BY status"))
+        self.assertEqual(counts, {"sent": 2, "pending": 2})
 
     def test_three_blocks_stop_in_once_and_infinite_modes(self):
         for once in (True, False):
@@ -97,13 +124,13 @@ class PendingRetryTests(TestCase):
             self.db, ["a@example.invalid", "b@example.invalid"], "qc.txt")
         _, calls = self.run_batch(bcc=1)
         self.assertEqual(len(calls), 3)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute(
                 "SELECT status,pending_retry_count FROM emails").fetchall(),
                 [("failed", 3), ("failed", 3)])
 
     def test_retry_count_survives_schema_check_and_reset_clears_it(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE emails SET pending_retry_count=2")
         self.client._upgrade_domain_schemas()
         self.assertEqual(self.row()["pending_retry_count"], 2)
@@ -114,7 +141,7 @@ class PendingRetryTests(TestCase):
         self.assertEqual(self.row()["status"], "pending")
 
     def test_existing_db_migrates_without_losing_rows(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("ALTER TABLE emails DROP COLUMN pending_retry_count")
         self.client._upgrade_domain_schemas()
         self.assertEqual(self.row()["email"], "retry@example.invalid")
@@ -127,7 +154,7 @@ class PendingRetryTests(TestCase):
         self.assertEqual(self.row()["pending_retry_count"], 0)
 
     def test_exhausted_record_stays_excluded_while_other_rows_cycle(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE emails SET status='failed', pending_retry_count=3")
             conn.execute("INSERT INTO emails (email,created_at,updated_at) VALUES (?, ?, ?)",
                          ("active@example.invalid", main.now_iso(), main.now_iso()))
