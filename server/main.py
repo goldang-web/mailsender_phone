@@ -6038,13 +6038,13 @@ def enqueue_imap_manual_check(device_id: str, domain: str, payload: ImapManualCh
             "mail_from": resolved_config.get("mail_from"),
             "all_headers_unique": bool(resolved_config.get("all_headers_unique")),
         }
-        substitution_payload: Optional[Dict[str, Any]] = None
-        if resolved_config.get("all_headers_unique") or reroll_on_retry_enabled:
-            substitution_payload = build_job_substitution_payload(
-                template_config,
-                substitution_rules,
-                source_rules,
-            )
+        # 치환 방식과 무관하게 substitution을 항상 실어 보낸다.
+        # 클라이언트가 Sent 도달 자동 재시작 때 새 치환자를 적용할 수 있도록 한다.
+        substitution_payload = build_job_substitution_payload(
+            template_config,
+            substitution_rules,
+            source_rules,
+        )
         existing_job = conn.execute(
             """
             SELECT id
@@ -6344,16 +6344,14 @@ def enqueue_global_batch(payload: GlobalBatchRequest) -> Dict[str, Any]:
             reroll_on_retry_enabled = sanitize_imap_reroll_on_retry(
                 base_config.get("imap_reroll_on_retry")
             )
-            substitution_payload: Optional[Dict[str, Any]] = None
-            if header_mode == "per_session" or reroll_on_retry_enabled:
-                substitution_payload = build_job_substitution_payload(
-                    template_config,
-                    substitution_rules,
-                    source_rules,
-                )
-            payload_map: Dict[str, Any] = {"config": resolved_config}
-            if substitution_payload:
-                payload_map["substitution"] = substitution_payload
+            # 치환 방식과 무관하게 substitution을 항상 실어 보낸다.
+            # 클라이언트가 Sent 도달 자동 재시작 때 새 치환자를 적용할 수 있도록 한다.
+            substitution_payload = build_job_substitution_payload(
+                template_config,
+                substitution_rules,
+                source_rules,
+            )
+            payload_map: Dict[str, Any] = {"config": resolved_config, "substitution": substitution_payload}
             job_payload = attach_telegram_credentials(
                 payload_map,
                 bot_token=bot_token,
@@ -6701,13 +6699,16 @@ def enqueue_batch_send(device_id: str, payload: BatchSendRequest) -> Dict[str, A
         reroll_on_retry_enabled = sanitize_imap_reroll_on_retry(
             base_config.get("imap_reroll_on_retry")
         )
-        payload_map: Dict[str, Any] = {"config": resolved_config}
-        if resolved_config.get("all_headers_unique") or reroll_on_retry_enabled:
-            payload_map["substitution"] = build_job_substitution_payload(
+        # 치환 방식과 무관하게 substitution을 항상 실어 보낸다.
+        # 클라이언트가 Sent 도달 자동 재시작 때 새 치환자를 적용할 수 있도록 한다.
+        payload_map: Dict[str, Any] = {
+            "config": resolved_config,
+            "substitution": build_job_substitution_payload(
                 template_config,
                 substitution_rules,
                 source_rules,
-            )
+            ),
+        }
         job_payload = attach_telegram_credentials(
             payload_map,
             bot_token=bot_token,

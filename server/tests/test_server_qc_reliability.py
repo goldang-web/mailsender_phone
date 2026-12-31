@@ -1,4 +1,5 @@
 """운영 DB와 외부 네트워크를 사용하지 않는 서버 장애 회귀 테스트."""
+import json
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +50,25 @@ class ServerReliabilityTests(TestCase):
     def report(self, report_id="r1", status="running", logs=True):
         result = {"logs": [{"log": "Sent|QC", "email": "qc@example.invalid", "delivery_status": "sent"}]} if logs else None
         return server.JobReportPayload(job_id=self.job, report_id=report_id, status=status, result=result)
+
+    def test_global_batch_always_includes_substitution_payload(self):
+        # 치환 방식과 무관하게 전체발송 작업에 substitution이 실리는지 확인한다.
+        # 클라이언트가 Sent 도달 자동 재시작 때 새 치환자를 적용할 수 있어야 하기 때문이다.
+        with server.get_conn() as conn:
+            conn.execute("UPDATE devices SET status='connected' WHERE id='qc'")
+            conn.commit()
+        result = server.enqueue_global_batch(
+            server.GlobalBatchRequest(domain="active", header_mode="same")
+        )
+        self.assertTrue(result["jobs"], "전체발송 작업이 생성되지 않았습니다")
+        with server.get_conn() as conn:
+            for job_id in result["jobs"]:
+                row = conn.execute("SELECT payload FROM jobs WHERE id=?", (job_id,)).fetchone()
+                payload = json.loads(row["payload"])
+                self.assertIn("substitution", payload, "전체발송 작업에 substitution이 없습니다")
+                substitution = payload["substitution"]
+                self.assertIn("template", substitution)
+                self.assertIn("rules", substitution)
 
     def test_lost_dispatch_is_replayed_until_client_acknowledges(self):
         first = self.heartbeat(received_job_ids=[])
