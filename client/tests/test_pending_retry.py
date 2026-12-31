@@ -98,6 +98,82 @@ class PendingRetryTests(TestCase):
             counts = dict(conn.execute("SELECT status, COUNT(*) FROM emails GROUP BY status"))
         self.assertEqual(counts, {"sent": 2, "pending": 2})
 
+    def test_sent_restart_rerolls_header_random_substitution(self):
+        # 자동 재시작할 때 헤더 랜덤 치환자가 전체발송을 새로 누른 것처럼 다시 치환되는지 검증한다.
+        # 세션마다(및 재시작 회차마다) X-Random 값이 달라야 한다.
+        main.MailClient._build_sqlite_from_emails(
+            self.db, [f"{i}@example.invalid" for i in range(4)], "qc.txt")
+        random_header = "X-Random: ${랜덤:영숫자:10}"
+        substitution_payload = {
+            "template": {
+                "helo": "localhost",
+                "mail_from": "qc@example.invalid",
+                "header": random_header,
+            },
+            # rules가 비면 apply_substitutions_to_config가 치환을 건너뛰므로 최소 1개 포함
+            "rules": [{"key": "rid", "source": "rnd-${랜덤:영숫자:6}", "encoding": "none", "value": ""}],
+        }
+        headers = []
+
+        def smtp(**kwargs):
+            headers.append(kwargs.get("header_text"))
+            return (True, "250 2.0.0 OK", datetime.now(timezone.utc), [],
+                    {"code": "250", "message": "250 2.0.0 OK"})
+
+        with patch.object(main, "send_via_telnet", side_effect=smtp):
+            result = self.client.handle_batch_send("naver", {"config": {
+                "batch_once": True, "session_count": 1, "bcc_count": 0,
+                "all_headers_unique": True,
+                "helo": "localhost", "mail_from": "qc@example.invalid",
+                "header": random_header,
+                "sent_stop_count": 2, "sent_stop_enabled": True,
+                "sent_restart_enabled": True,
+            }, "substitution": substitution_payload}, "qc-job")
+
+        self.assertEqual(result.status, "success")
+        self.assertGreaterEqual(len(headers), 4)
+        # 치환된 랜덤 값이 남아 있으면 안 되고, 세션마다 서로 달라야 한다.
+        for header in headers:
+            self.assertNotIn("${", header or "")
+        self.assertGreater(len(set(headers)), 1, "재시작/세션 간 헤더 치환이 동일합니다")
+
+    def test_sent_restart_rerolls_headers_when_unique_disabled(self):
+        # "모든 헤더 개별화"가 꺼진 상태(사용자 기본 설정)에서도 자동 재시작하면
+        # 전체발송을 새로 누른 것처럼 새 치환자가 적용되어 헤더가 바뀌어야 한다.
+        main.MailClient._build_sqlite_from_emails(
+            self.db, [f"{i}@example.invalid" for i in range(4)], "qc.txt")
+        random_header = "X-Random: ${랜덤:영소:1-2}"
+        substitution_payload = {
+            "template": {
+                "helo": "localhost",
+                "mail_from": "qc@example.invalid",
+                "header": random_header,
+            },
+            "rules": [{"key": "rid", "source": "rnd-${랜덤:영소:1-2}", "encoding": "none", "value": ""}],
+        }
+        headers = []
+
+        def smtp(**kwargs):
+            headers.append(kwargs.get("header_text"))
+            return (True, "250 2.0.0 OK", datetime.now(timezone.utc), [],
+                    {"code": "250", "message": "250 2.0.0 OK"})
+
+        with patch.object(main, "send_via_telnet", side_effect=smtp):
+            result = self.client.handle_batch_send("naver", {"config": {
+                "batch_once": True, "session_count": 1, "bcc_count": 0,
+                "all_headers_unique": False,
+                "helo": "localhost", "mail_from": "qc@example.invalid",
+                "header": random_header,
+                "sent_stop_count": 2, "sent_stop_enabled": True,
+                "sent_restart_enabled": True,
+            }, "substitution": substitution_payload}, "qc-job")
+
+        self.assertEqual(result.status, "success")
+        # 재시작 회차之间 헤더가 달라야 한다(새 치환자 적용). 개별화가 꺼져 있어도
+        # 재시작 시 새 치환이 되므로 1회차와 2회차 헤더가 동일하면 안 된다.
+        self.assertGreaterEqual(len(headers), 4)
+        self.assertGreater(len(set(headers)), 1, "개별화 꺼짐 상태에서도 재시작 간 헤더가 동일합니다")
+
     def test_three_blocks_stop_in_once_and_infinite_modes(self):
         for once in (True, False):
             with self.subTest(once=once):

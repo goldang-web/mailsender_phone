@@ -45,7 +45,7 @@ from lib import substitution as substitution_lib
 from lib.encoding_utils import encode_substitution_value
 
 
-APP_VERSION = "0.0.140"
+APP_VERSION = "0.0.141"
 
 smtp_utils.TELNET_READ_TIMEOUT_SECONDS = 5
 
@@ -8001,7 +8001,12 @@ class MailClient:
             info_message = stop_reason or f"Sent {sent_limit:,}건 도달 · 전체발송 재시작"
             print(f"[배치 발송] {domain_label} · {info_message} · 자동 재시작")
             self._maybe_flush_sent_sequences(force=True)
-            return self.handle_batch_send(domain, payload, job_id, sent_for_limit=0)
+            # 전체발송 버튼을 새로 누른 것처럼 새 치환자를 적용한 payload로 다시 시작한다.
+            restart_payload = dict(payload)
+            if substitution_payload:
+                restart_config, _ = self._render_all_headers_unique_config(config, substitution_payload)
+                restart_payload["config"] = restart_config
+            return self.handle_batch_send(domain, restart_payload, job_id, sent_for_limit=0)
 
         if self._imap_settings_dirty:
             self.persist()
